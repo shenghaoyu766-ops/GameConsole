@@ -64,12 +64,20 @@
 <h2 id="screenshots">📸 界面截图 / Screenshots</h2>
 
 <p align="center">
-  <img src="docs/dashboard.png" alt="Game Console dashboard" width="320" />
+  <img src="docs/dashboard.png" alt="Game Console dashboard (中文)" width="320" />
   &nbsp;&nbsp;
-  <img src="docs/settings.png" alt="Game Console settings" width="320" />
+  <img src="docs/dashboard-en.png" alt="Game Console dashboard (English)" width="320" />
 </p>
 
-<p align="center"><sub>Dashboard (demo data with neutral task names) · Settings</sub></p>
+<p align="center"><sub>Dashboard · 中文 / English</sub></p>
+
+<p align="center">
+  <img src="docs/settings.png" alt="Game Console settings (中文)" width="320" />
+  &nbsp;&nbsp;
+  <img src="docs/settings-en.png" alt="Game Console settings (English)" width="320" />
+</p>
+
+<p align="center"><sub>Settings · 中文 / English</sub></p>
 
 Requires macOS 14+ (Sonoma) and Swift 5.9+ (Xcode command line tools). Works on Apple Silicon and
 Intel Macs; the UI supports 简体中文 and English (or follows the system language). Built and tested
