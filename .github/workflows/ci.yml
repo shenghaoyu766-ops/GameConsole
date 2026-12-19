@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Swift version
+        run: swift --version
+
+      - name: Unit tests
+        run: swift test
+
+      - name: Build app bundle
+        run: ./build.sh
+
+      - name: Sandboxed CLI end-to-end tests
+        run: python3 scripts/sandbox_e2e.py
+
+      - name: Stress end-to-end tests
+        run: python3 scripts/stress_e2e.py

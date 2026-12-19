@@ -1,0 +1,239 @@
+import Foundation
+
+// Shared data types and path helpers for GameConsole.
+// This file is the API contract between the core engine and the UI. Do not change
+// existing signatures; add new helpers in separate files instead.
+
+// MARK: - Environment / paths
+
+public struct HermesEnv: Sendable {
+    public let hermesHome: URL
+    public let hermesBin: String
+    public let colimaBin: String?
+    public init(hermesHome: URL, hermesBin: String, colimaBin: String?) {
+        self.hermesHome = hermesHome
+        self.hermesBin = hermesBin
+        self.colimaBin = colimaBin
+    }
+    public var cronDir: URL { hermesHome.appendingPathComponent("cron") }
+    public var jobsFile: URL { cronDir.appendingPathComponent("jobs.json") }
+    public var stateDir: URL { hermesHome.appendingPathComponent("state") }
+    public var stateFile: URL { stateDir.appendingPathComponent("game-mode.json") }
+    public var queueFile: URL { stateDir.appendingPathComponent("game-mode-restore.json") }
+    public var queueLog: URL { stateDir.appendingPathComponent("game-mode-restore.log") }
+    public var protectFile: URL { stateDir.appendingPathComponent("game-mode-protect.json") }
+    public var opLockFile: URL { stateDir.appendingPathComponent("game-mode-op.lock") }
+    public var guardLockFile: URL { stateDir.appendingPathComponent("game-mode-guard.lock") }
+    public var workerLockFile: URL { stateDir.appendingPathComponent("game-mode-restore.lock") }
+    public var actionLog: URL { stateDir.appendingPathComponent("game-mode.log") }
+    public var queueBadFile: URL { stateDir.appendingPathComponent("game-mode-restore.bad") }
+    private static let localBinPath: String = {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin").path
+    }()
+    private static let searchPathPrefix = "\(localBinPath):/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    /// Environment for every child process we launch (hermes, colima, our own helpers).
+    public func childEnvironment() -> [String: String] {
+        var e = ProcessInfo.processInfo.environment
+        e["PATH"] = e["PATH"].map { Self.searchPathPrefix + ":" + $0 } ?? Self.searchPathPrefix
+        e["HERMES_HOME"] = hermesHome.path
+        e["HERMES_BIN"] = hermesBin
+        if let colimaBin { e["GAMECONSOLE_COLIMA_BIN"] = colimaBin }
+        return e
+    }
+    public static func current() -> HermesEnv {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let env = ProcessInfo.processInfo.environment
+        let hermesHome: URL
+        if let raw = env["HERMES_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            hermesHome = URL(fileURLWithPath: (raw as NSString).expandingTildeInPath)
+        } else {
+            hermesHome = home.appendingPathComponent(".hermes")
+        }
+        // Hermes is optional: without it the console still unloads models and stops colima.
+        // Search the usual install locations because a Finder-launched app has a minimal PATH.
+        let localBin = home.appendingPathComponent(".local/bin").path
+        var hermes = (env["HERMES_BIN"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !hermes.isEmpty {
+            hermes = (hermes as NSString).expandingTildeInPath
+        } else if let found = firstExecutable([
+            localBin + "/hermes", "/opt/homebrew/bin/hermes", "/usr/local/bin/hermes",
+        ]) {
+            hermes = found
+        } else if let found = findInPath("hermes", env: mergedSearchEnv(env)) {
+            hermes = found
+        } else {
+            hermes = "hermes"
+        }
+        var colima: String? = nil
+        if let raw = env["GAMECONSOLE_COLIMA_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            colima = (raw as NSString).expandingTildeInPath
+        } else if let c = firstExecutable([
+            "/opt/homebrew/bin/colima", "/usr/local/bin/colima", localBin + "/colima",
+        ]) {
+            colima = c
+        } else {
+            colima = findInPath("colima", env: mergedSearchEnv(env))
+        }
+        return HermesEnv(hermesHome: hermesHome, hermesBin: hermes, colimaBin: colima)
+    }
+    private static func mergedSearchEnv(_ env: [String: String]) -> [String: String] {
+        var merged = env
+        merged["PATH"] = env["PATH"].map { searchPathPrefix + ":" + $0 } ?? searchPathPrefix
+        return merged
+    }
+    private static func firstExecutable(_ paths: [String]) -> String? {
+        paths.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+    static func findInPath(_ name: String, env: [String: String]) -> String? {
+        let path = env["PATH"] ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        for dir in path.split(separator: ":") {
+            let p = String(dir) + "/" + name
+            if FileManager.default.isExecutableFile(atPath: p) { return p }
+        }
+        return nil
+    }
+}
+
+// MARK: - Values
+
+public struct PausedJob: Equatable, Hashable, Sendable {
+    public var id: String
+    public var name: String
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
+public struct GameState: Equatable, Sendable {
+    public var on: Bool
+    public var since: String
+    public var pausedJobs: [PausedJob]
+    public var colimaStopped: Bool
+    public var freeBefore: Int?
+    public var freeAfter: Int?
+    public init(on: Bool = true, since: String = "", pausedJobs: [PausedJob] = [],
+                colimaStopped: Bool = false, freeBefore: Int? = nil, freeAfter: Int? = nil) {
+        self.on = on
+        self.since = since
+        self.pausedJobs = pausedJobs
+        self.colimaStopped = colimaStopped
+        self.freeBefore = freeBefore
+        self.freeAfter = freeAfter
+    }
+}
+
+public struct JobInfo: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let name: String
+    public let enabled: Bool
+    public let state: String?
+    public let pausedAt: String?
+    public let scheduleDisplay: String?
+    public let nextRunAt: String?
+    public let script: String?
+    public init(id: String, name: String, enabled: Bool, state: String? = nil,
+                pausedAt: String? = nil, scheduleDisplay: String? = nil,
+                nextRunAt: String? = nil, script: String? = nil) {
+        self.id = id
+        self.name = name
+        self.enabled = enabled
+        self.state = state
+        self.pausedAt = pausedAt
+        self.scheduleDisplay = scheduleDisplay
+        self.nextRunAt = nextRunAt
+        self.script = script
+    }
+    /// True when the job is not runnable by the scheduler (manually disabled or paused).
+    public var isPaused: Bool {
+        if !enabled { return true }
+        if let state, state == "paused" { return true }
+        if pausedAt != nil { return true }
+        return false
+    }
+}
+
+public struct StatusReport: Equatable, Sendable {
+    public var state: GameState?
+    public var pending: Int
+    public var workerRunning: Bool
+    public var jobs: [JobInfo]
+    public var protectedIds: Set<String>
+    public var protectedNames: Set<String>
+    public init(state: GameState?, pending: Int, workerRunning: Bool, jobs: [JobInfo],
+                protectedIds: Set<String>, protectedNames: Set<String>) {
+        self.state = state
+        self.pending = pending
+        self.workerRunning = workerRunning
+        self.jobs = jobs
+        self.protectedIds = protectedIds
+        self.protectedNames = protectedNames
+    }
+}
+
+public struct ProcSample: Identifiable, Equatable, Sendable {
+    public let pid: Int32
+    public let name: String
+    public let path: String
+    public let cpuPct: Double
+    public let rssBytes: UInt64
+    public var id: Int32 { pid }
+    public init(pid: Int32, name: String, path: String, cpuPct: Double, rssBytes: UInt64) {
+        self.pid = pid
+        self.name = name
+        self.path = path
+        self.cpuPct = cpuPct
+        self.rssBytes = rssBytes
+    }
+}
+
+public struct SystemMetrics: Equatable, Sendable {
+    public var cpuPct: Double?
+    public var gpuPct: Int?
+    public var gpuMemBytes: UInt64?
+    public var freeMemPct: Int?
+    public var memUsedPct: Int?
+    public var swapUsed: String
+    public var llama: [ProcSample]
+    public var colimaRunning: Bool
+    public init(cpuPct: Double? = nil, gpuPct: Int? = nil, gpuMemBytes: UInt64? = nil,
+                freeMemPct: Int? = nil, memUsedPct: Int? = nil, swapUsed: String = "0 B",
+                llama: [ProcSample] = [], colimaRunning: Bool = false) {
+        self.cpuPct = cpuPct
+        self.gpuPct = gpuPct
+        self.gpuMemBytes = gpuMemBytes
+        self.freeMemPct = freeMemPct
+        self.memUsedPct = memUsedPct
+        self.swapUsed = swapUsed
+        self.llama = llama
+        self.colimaRunning = colimaRunning
+    }
+}
+
+public enum ProgressStage: String, Sendable {
+    case locking
+    case pausingJobs
+    case unloadingModels
+    case stoppingColima
+    case writingState
+    case startingGuard
+    case resumingJobs
+    case startingColima
+    case flushingQueue
+    case done
+}
+
+public struct ActionResult: Equatable, Sendable {
+    public let ok: Bool
+    public let output: String
+    public init(ok: Bool, output: String) {
+        self.ok = ok
+        self.output = output
+    }
+}
+
+public extension Notification.Name {
+    /// Posted (cross-process) whenever game-mode.json is written or removed, so the menu-bar app
+    /// can flip its icon without polling. The name must match JobStore's notification constant.
+    static let gameConsoleModeChanged = Notification.Name("com.gameconsole.app.modeChanged")
+}

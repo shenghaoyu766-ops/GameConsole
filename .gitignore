@@ -1,0 +1,15 @@
+.build/
+build/
+.swiftpm/
+*.app/
+__pycache__/
+*.pyc
+*.log
+state/
+cache/
+.env
+.env.*
+!.env.example
+.DS_Store
+*.xcuserstate
+xcuserdata/

@@ -1,0 +1,235 @@
+import XCTest
+import Foundation
+import Darwin
+@testable import GameConsoleCore
+
+final class HelperTests: GameConsoleTestCase {
+
+    // MARK: Sampler pure helpers
+
+    func testPerProcessCPUPercentMath() {
+        XCTAssertEqual(Sampler.computeCPUPercent(prevNs: 0, currNs: 1_000_000_000, deltaWallSeconds: 2), 50, accuracy: 0.0001)
+        XCTAssertEqual(Sampler.computeCPUPercent(prevNs: 2_000_000_000, currNs: 3_000_000_000, deltaWallSeconds: 1), 100, accuracy: 0.0001)
+        XCTAssertEqual(Sampler.computeCPUPercent(prevNs: 0, currNs: 2_000_000_000, deltaWallSeconds: 1), 200, accuracy: 0.0001)
+        XCTAssertEqual(Sampler.computeCPUPercent(prevNs: 5, currNs: 10, deltaWallSeconds: 0), 0)
+        XCTAssertEqual(Sampler.computeCPUPercent(prevNs: 10, currNs: 5, deltaWallSeconds: 1), 0)
+    }
+
+    func testGPUStatsParsing() {
+        let stats = Sampler.parseGPUStats([
+            "Device Utilization %": 42,
+            "In use system memory": 1024,
+            "Alloc system memory": 99999,
+        ])
+        XCTAssertEqual(stats.pct, 42)
+        XCTAssertEqual(stats.memBytes, 1024)
+
+        let ns = Sampler.parseGPUStats([
+            "Device Utilization %": NSNumber(value: 77),
+            "In use system memory": NSNumber(value: 8_850_145_280),
+        ])
+        XCTAssertEqual(ns.pct, 77)
+        XCTAssertEqual(ns.memBytes, 8_850_145_280)
+
+        let empty = Sampler.parseGPUStats([:])
+        XCTAssertNil(empty.pct)
+        XCTAssertNil(empty.memBytes)
+
+        let capped = Sampler.parseGPUStats(["Device Utilization %": 150])
+        XCTAssertEqual(capped.pct, 100)
+
+        // Older Intel/AMD accelerators expose GPU Activity instead of Device Utilization.
+        let legacy = Sampler.parseGPUStats(["GPU Activity(%)": 23, "In use system memory": 512])
+        XCTAssertEqual(legacy.pct, 23)
+        XCTAssertEqual(legacy.memBytes, 512)
+    }
+
+    func testResidentCPUPrimeMakesFirstSampleImmediate() {
+        let sampler = Sampler()
+        sampler.sampleCPUOnly()
+        Thread.sleep(forTimeInterval: 1.05)
+        let metrics = sampler.sampleSystem()
+        XCTAssertNotNil(metrics.cpuPct, "a primed baseline must yield a reading on the first panel sample")
+        if let cpu = metrics.cpuPct { XCTAssertTrue((0...100).contains(cpu)) }
+    }
+
+    func testHermesEnvPathsAndChildEnvironment() {
+        let env = HermesEnv(
+            hermesHome: URL(fileURLWithPath: "/tmp/gc-home"),
+            hermesBin: "/tmp/gc-home/bin/hermes",
+            colimaBin: nil
+        )
+        XCTAssertEqual(env.jobsFile.path, "/tmp/gc-home/cron/jobs.json")
+        XCTAssertEqual(env.stateFile.path, "/tmp/gc-home/state/game-mode.json")
+        let child = env.childEnvironment()
+        XCTAssertEqual(child["HERMES_HOME"], "/tmp/gc-home")
+        XCTAssertEqual(child["HERMES_BIN"], "/tmp/gc-home/bin/hermes")
+        let path = child["PATH"] ?? ""
+        XCTAssertTrue(path.contains("/opt/homebrew/bin"), path)
+        XCTAssertTrue(path.contains("/usr/local/bin"), path)
+        XCTAssertTrue(path.contains("/.local/bin"), path)
+    }
+
+    func testByteFormatting() {
+        XCTAssertEqual(Sampler.formatBytes(0), "0 B")
+        XCTAssertEqual(Sampler.formatBytes(1023), "1023 B")
+        XCTAssertEqual(Sampler.formatBytes(2048), "2.0 KB")
+        XCTAssertEqual(Sampler.formatBytes(12_897_485), "12.3 MB")
+        XCTAssertEqual(Sampler.formatBytes(1_288_490_189), "1.20 GB")
+    }
+
+    func testColimaProcessDetection() {
+        XCTAssertTrue(Sampler.isColimaProcess(path: "/Users/x/.colima/_lima/colima/qemu-system-aarch64"))
+        XCTAssertTrue(Sampler.isColimaProcess(path: "/opt/homebrew/bin/limactl"))
+        XCTAssertFalse(Sampler.isColimaProcess(path: "/Users/x/.lima/default/qemu-system-aarch64"))
+        XCTAssertFalse(Sampler.isColimaProcess(path: "/opt/homebrew/Cellar/lima/bin/qemu-system-x86_64"))
+        XCTAssertFalse(Sampler.isColimaProcess(path: "/usr/bin/sleep"))
+        XCTAssertFalse(Sampler.isColimaProcess(path: ""))
+    }
+
+    func testSamplerIsInProcessAndSmoke() {
+        let sampler = Sampler()
+        let first = sampler.sampleSystem()
+        XCTAssertNil(first.cpuPct, "first CPU sample has no delta yet")
+        XCTAssertNotNil(first.freeMemPct)
+        if let free = first.freeMemPct { XCTAssertTrue((0...100).contains(free)) }
+        XCTAssertFalse(first.swapUsed.isEmpty)
+        XCTAssertTrue(sampler.samplePanel(limit: 5).top.isEmpty, "first process sample has no delta yet")
+
+        // Delta sampling needs a ≥1 s window for process CPU% (and stays <5 s to be fresh).
+        Thread.sleep(forTimeInterval: 1.1)
+        let second = sampler.samplePanel(limit: 5)
+        XCTAssertNotNil(second.metrics.cpuPct)
+        if let cpu = second.metrics.cpuPct { XCTAssertTrue((0...100).contains(cpu)) }
+        if let gpu = second.metrics.gpuPct { XCTAssertTrue((0...100).contains(gpu)) }
+        XCTAssertLessThanOrEqual(second.top.count, 5)
+        for proc in second.top {
+            XCTAssertGreaterThan(proc.cpuPct, 0)
+            XCTAssertGreaterThan(proc.pid, 0)
+            XCTAssertGreaterThan(proc.rssBytes, 0)
+        }
+    }
+
+    func testSamplerListsSplashEngineButNotItsServer() throws {
+        let fixture = try makeFixture(colima: false)
+        let serverPath = try fixture.makeSleeper(named: "python3")
+        let enginePath = try fixture.makeSleeper(named: "splash")
+        let server = Process()
+        server.executableURL = URL(fileURLWithPath: serverPath)
+        server.arguments = ["-u", "-P", "-m", "server.server", "/m", "--model", "m",
+                            "--binary", enginePath, "--port", "8099", "--serve-record", "/tmp/r.json"]
+        try server.run()
+        let engine = Process()
+        engine.executableURL = URL(fileURLWithPath: enginePath)
+        engine.arguments = ["serve-native", "/m"]
+        try engine.run()
+        defer {
+            for p in [server, engine] where p.isRunning { p.terminate(); p.waitUntilExit() }
+            try? FileManager.default.removeItem(at: fixture.root)
+        }
+        let sPID = server.processIdentifier, ePID = engine.processIdentifier
+        XCTAssertTrue(fixture.waitUntil(timeout: 2) {
+            ProcessTable.isRunning(sPID) && ProcessTable.isRunning(ePID)
+        })
+        let system = Sampler().sampleSystem()
+        let row = system.llama.first { $0.pid == ePID }
+        XCTAssertEqual(row?.name, "Splash")
+        XCTAssertFalse(system.llama.contains { $0.pid == sPID }, "the Python server wrapper holds no model weights")
+        let panel = Sampler().samplePanel(limit: 0).metrics
+        XCTAssertTrue(panel.llama.contains { $0.pid == ePID && $0.name == "Splash" })
+        XCTAssertFalse(panel.llama.contains { $0.pid == sPID })
+    }
+
+    // MARK: CLI
+
+    func testLlamaServerAndArgvParsing() {
+        XCTAssertTrue(ProcessTable.isLlamaServer(path: "/Applications/Ollama.app/Contents/Resources/llama-server"))
+        XCTAssertFalse(ProcessTable.isLlamaServer(path: "/Users/x/projects/llama-server/.venv/bin/python"))
+        XCTAssertFalse(ProcessTable.isLlamaServer(path: "/tmp/llama-server-wrapper"))
+        XCTAssertFalse(ProcessTable.isLlamaServer(path: ""))
+
+        let appEngine = "/Applications/Splash.app/Contents/Resources/splash/engine/splash"
+        let brewEngine = "/opt/homebrew/Cellar/splash/1.8.1/libexec/engine/splash"
+        XCTAssertTrue(ProcessTable.isSplashEngine(path: appEngine, args: [appEngine, "serve-native", "/m"]))
+        XCTAssertTrue(ProcessTable.isSplashEngine(path: brewEngine, args: [brewEngine, "serve-native", "/m"]))
+        XCTAssertFalse(ProcessTable.isSplashEngine(path: appEngine, args: [appEngine, "serve", "--model", "m"]))
+        XCTAssertFalse(ProcessTable.isSplashEngine(path: "/Applications/Splash.app/Contents/MacOS/Splash", args: ["x", "serve-native"]))
+        XCTAssertFalse(ProcessTable.isSplashEngine(path: "/bin/sleep", args: ["/bin/sleep", "serve-native"]))
+        XCTAssertFalse(ProcessTable.isSplashEngine(path: "", args: ["serve-native"]))
+
+        let serverArgs = [
+            "/opt/homebrew/Cellar/splash/1.8.1/libexec/python/bin/python3",
+            "-u", "-P", "-m", "server.server", "/models/x", "--model", "m",
+            "--binary", brewEngine, "--port", "8099", "--serve-record", "/tmp/r.json",
+        ]
+        XCTAssertTrue(ProcessTable.isSplashServer(args: serverArgs))
+        XCTAssertFalse(ProcessTable.isSplashServer(args: ["python3", "-m", "other.server", "--serve-record", "r", "--binary", "b"]))
+        XCTAssertFalse(ProcessTable.isSplashServer(args: ["python3", "server.server", "--serve-record", "r", "--binary", "b"]))
+        XCTAssertFalse(ProcessTable.isSplashServer(args: ["python3", "-m", "server.server", "--binary", "b"]))
+        XCTAssertFalse(ProcessTable.isSplashServer(args: ["python3", "-m", "server.server", "--serve-record", "r"]))
+        XCTAssertFalse(ProcessTable.isSplashServer(args: []))
+
+        var bytes: [UInt8] = []
+        var argc = Int32(2)
+        withUnsafeBytes(of: &argc) { bytes.append(contentsOf: $0) }
+        bytes += Array("/x/GameConsole\0\0".utf8)
+        bytes += Array("--restore-worker\0--flag\0".utf8)
+        XCTAssertEqual(ProcessTable.parseProcArgs(bytes), ["--restore-worker", "--flag"])
+        XCTAssertEqual(ProcessTable.parseProcArgs([]), [])
+        XCTAssertEqual(ProcessTable.parseProcArgs([0, 0, 0, 0]), [])
+    }
+
+    func testIsCLIInvocation() {
+        XCTAssertTrue(CLI.isCLIInvocation(argv0: "/usr/local/bin/game-mode", args: []))
+        XCTAssertTrue(CLI.isCLIInvocation(argv0: "game-mode", args: ["status"]))
+        XCTAssertTrue(CLI.isCLIInvocation(argv0: "/Applications/GameConsole.app/Contents/MacOS/GameConsole", args: ["on"]))
+        XCTAssertTrue(CLI.isCLIInvocation(argv0: "/x/GameConsole", args: ["off"]))
+        XCTAssertTrue(CLI.isCLIInvocation(argv0: "/x/GameConsole", args: ["status"]))
+        XCTAssertTrue(CLI.isCLIInvocation(argv0: "/x/GameConsole", args: ["--help"]))
+        XCTAssertTrue(CLI.isCLIInvocation(argv0: "/x/GameConsole", args: ["-h"]))
+        XCTAssertTrue(CLI.isCLIInvocation(argv0: "/x/GameConsole", args: ["--version"]))
+        XCTAssertTrue(CLI.isCLIInvocation(argv0: "/x/GameConsole", args: ["-v"]))
+        XCTAssertTrue(CLI.isCLIInvocation(argv0: "/x/GameConsole", args: ["--guard"]))
+        XCTAssertTrue(CLI.isCLIInvocation(argv0: "/x/GameConsole", args: ["--restore-worker"]))
+        XCTAssertFalse(CLI.isCLIInvocation(argv0: "/x/GameConsole", args: []))
+        XCTAssertFalse(CLI.isCLIInvocation(argv0: "/x/GameConsole", args: ["bogus"]))
+        XCTAssertFalse(CLI.isCLIInvocation(argv0: "/x/GameConsole", args: ["--bogus"]))
+    }
+
+    func testCLIRunExitCodes() {
+        XCTAssertEqual(CLI.run(args: ["--version"]), 0)
+        XCTAssertEqual(CLI.run(args: ["-v"]), 0)
+        XCTAssertEqual(CLI.run(args: ["--help"]), 0)
+        XCTAssertEqual(CLI.run(args: ["-h"]), 0)
+        XCTAssertEqual(CLI.run(args: []), 0)
+        XCTAssertEqual(CLI.run(args: ["on", "--bogus"]), 2)
+        XCTAssertEqual(CLI.run(args: ["off", "--bogus"]), 2)
+        XCTAssertEqual(CLI.run(args: ["bogus"]), 2)
+        XCTAssertEqual(CLI.stageLabel(.pausingJobs), "pausing jobs")
+        XCTAssertEqual(CLI.stageLabel(.unloadingModels), "unloading models")
+        XCTAssertEqual(CLI.stageLabel(.stoppingColima), "stopping colima")
+        XCTAssertEqual(CLI.stageLabel(.writingState), "writing state")
+        XCTAssertEqual(CLI.stageLabel(.startingGuard), "starting guard")
+        XCTAssertEqual(CLI.stageLabel(.resumingJobs), "resuming jobs")
+        XCTAssertEqual(CLI.stageLabel(.startingColima), "starting colima")
+        XCTAssertEqual(CLI.stageLabel(.flushingQueue), "flushing restore queue")
+    }
+
+    // MARK: Termination / spawn
+
+    func testTerminateRefusesUnsafePids() {
+        XCTAssertFalse(GameEngine.terminate(pid: 0))
+        XCTAssertFalse(GameEngine.terminate(pid: 1))
+        XCTAssertFalse(GameEngine.terminate(pid: -5))
+        XCTAssertFalse(GameEngine.terminate(pid: getpid()))
+        XCTAssertFalse(GameEngine.terminate(pid: 999_999))
+    }
+
+    func testSpawnDetachedRunsChildWithArgs() throws {
+        let fixture = try makeFixture(colima: false)
+        let pid = ProcessRunner.spawnDetached(fixture.selfPath, args: ["--guard", "--flag"], env: fixture.env)
+        XCTAssertGreaterThan(pid, 0)
+        let logged = fixture.waitUntil { fixture.selfLogText.contains("--guard --flag") }
+        XCTAssertTrue(logged, "detached child should run and log its args: \(fixture.selfLogText)")
+    }
+}

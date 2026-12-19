@@ -1,0 +1,89 @@
+import Foundation
+import Darwin
+
+/// Create a directory (and intermediates) if it does not exist. Best effort.
+func ensureDirectory(_ url: URL) {
+    try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+}
+
+/// Exclusive advisory lock over flock(2). All users are separate processes, so the lock is
+/// also released automatically if the holder dies.
+final class FileLock {
+    private var fd: Int32
+    private let path: URL
+    init?(path: URL) {
+        ensureDirectory(path.deletingLastPathComponent())
+        let f = open(path.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard f >= 0 else { return nil }
+        self.fd = f
+        self.path = path
+    }
+    deinit { release() }
+    /// Poll for the exclusive lock every 50 ms until `timeout` seconds elapse.
+    func lockExclusive(timeout: TimeInterval) -> Bool {
+        guard fd >= 0 else { return false }
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 { return true }
+            if errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR { return false }
+            if Date() >= deadline { return false }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+    /// Try once to take the exclusive lock.
+    func lockNonBlocking() -> Bool {
+        guard fd >= 0 else { return false }
+        return flock(fd, LOCK_EX | LOCK_NB) == 0
+    }
+    /// Replace the file contents with `text` (used for pid files).
+    func writePID(_ text: String) {
+        guard fd >= 0 else { return }
+        _ = ftruncate(fd, 0)
+        _ = lseek(fd, 0, SEEK_SET)
+        let bytes = Array((text + "\n").utf8)
+        _ = bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+    }
+    func release() {
+        guard fd >= 0 else { return }
+        _ = flock(fd, LOCK_UN)
+        _ = close(fd)
+        fd = -1
+    }
+}
+
+/// Minimal thread-safe array for collecting concurrent results.
+final class LockedArray<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [T]
+    init(repeating value: T, count: Int) {
+        storage = Array(repeating: value, count: count)
+    }
+    func set(_ index: Int, _ value: T) {
+        lock.lock()
+        if storage.indices.contains(index) { storage[index] = value }
+        lock.unlock()
+    }
+    var values: [T] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+}
+
+/// Run `body` for every (index, item) with at most `maxConcurrency` in flight and wait for all.
+func concurrentForEach<T>(_ items: [(Int, T)], maxConcurrency: Int = 4, _ body: @escaping (Int, T) -> Void) {
+    guard !items.isEmpty else { return }
+    let group = DispatchGroup()
+    let sem = DispatchSemaphore(value: max(1, maxConcurrency))
+    let queue = DispatchQueue.global(qos: .userInitiated)
+    for (index, item) in items {
+        sem.wait()
+        group.enter()
+        queue.async {
+            body(index, item)
+            sem.signal()
+            group.leave()
+        }
+    }
+    group.wait()
+}
