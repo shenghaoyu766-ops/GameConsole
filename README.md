@@ -1,4 +1,48 @@
-# Game Console 1.4.0
+<p align="center">
+<h1 align="center">🎮 Game Console</h1>
+</p>
+
+<p align="center">
+  <a href="https://github.com/shenghaoyu766-ops/GameConsole/releases">
+    <img alt="version" src="https://img.shields.io/github/v/release/shenghaoyu766-ops/GameConsole?label=version" />
+  </a>
+  <a href="https://github.com/shenghaoyu766-ops/GameConsole/actions/workflows/ci.yml">
+    <img alt="Status" src="https://img.shields.io/github/actions/workflow/status/shenghaoyu766-ops/GameConsole/ci.yml?branch=main&label=Status" />
+  </a>
+  <a href="https://github.com/shenghaoyu766-ops/GameConsole/pulls">
+    <img alt="PRs Welcome" src="https://img.shields.io/badge/PRs-Welcome-red" />
+  </a>
+  <a href="https://github.com/shenghaoyu766-ops/GameConsole/stargazers">
+    <img alt="stars" src="https://img.shields.io/github/stars/shenghaoyu766-ops/GameConsole" />
+  </a>
+  <a href="https://github.com/shenghaoyu766-ops/GameConsole/network/members">
+    <img alt="FORK" src="https://img.shields.io/github/forks/shenghaoyu766-ops/GameConsole?color=FF8000" />
+  </a>
+  <a href="https://github.com/shenghaoyu766-ops/GameConsole/issues">
+    <img alt="Issues" src="https://img.shields.io/github/issues/shenghaoyu766-ops/GameConsole?color=0088ff" />
+  </a>
+  <br />
+</p>
+
+<div align="center">
+<p align="center">
+  <a href="#overview">项目简介</a> /
+  <a href="#screenshots">界面截图</a> /
+  <a href="#install">安装</a> /
+  <a href="#compatibility">Agent 兼容</a> /
+  <a href="#cli">CLI</a> /
+  <a href="#game-mode">游戏模式</a> /
+  <a href="#panel">面板</a> /
+  <a href="#energy">能耗设计</a> /
+  <a href="#verify">构建与验证</a> /
+  <a href="#changelog">版本记录</a> /
+  <a href="#feedback">建议与反馈</a>
+</p>
+</div>
+
+---
+
+<h2 id="overview">💡 项目简介 / Overview</h2>
 
 **English** — Game Console is a native macOS menu-bar app and `game-mode` CLI that shows live CPU, GPU, memory, local-model and scheduled-task status, and frees resources before a game session with one click: it pauses scheduled tasks, unloads local model processes, stops colima and restores everything afterwards. It is a single Swift binary with an in-process sampler (no child processes, no network access), optional Hermes / Ollama / Splash / colima integration, and a 32-provider agent compatibility catalog.
 
@@ -17,21 +61,21 @@
   relaunched on exit)
 - **Optional CPU resident sampling** (Settings → gear): instant CPU reading when opening the panel
 
-## Screenshots
+<h2 id="screenshots">📸 界面截图 / Screenshots</h2>
 
-Dashboard (demo data with neutral task names):
+<p align="center">
+  <img src="docs/dashboard.png" alt="Game Console dashboard" width="320" />
+  &nbsp;&nbsp;
+  <img src="docs/settings.png" alt="Game Console settings" width="320" />
+</p>
 
-![Game Console dashboard](docs/dashboard.png)
-
-Settings:
-
-![Game Console settings](docs/settings.png)
+<p align="center"><sub>Dashboard (demo data with neutral task names) · Settings</sub></p>
 
 Requires macOS 14+ (Sonoma) and Swift 5.9+ (Xcode command line tools). Works on Apple Silicon and
 Intel Macs; the UI supports 简体中文 and English (or follows the system language). Built and tested
 on macOS 27.3 / M5 Pro (2026-12-18/19).
 
-## Install
+<h2 id="install">🚀 安装 / Install</h2>
 
 ```bash
 git clone https://github.com/shenghaoyu766-ops/GameConsole.git GameConsole
@@ -80,7 +124,7 @@ Environment overrides (helpful for non-default installs / testing):
 | `GAMECONSOLE_COLIMA_BIN` | auto: `/opt/homebrew/bin/colima`, `/usr/local/bin/colima`, `~/.local/bin/colima`, `PATH` | Colima CLI |
 | `GAMECONSOLE_STAGGER_SECONDS` | `60` | Step between staggered restore jobs |
 
-## Agent compatibility (32 built-in providers)
+<h2 id="compatibility">🧩 Agent 兼容 / Agent compatibility (32 built-in providers)</h2>
 
 Built-ins cover the mainstream agents/products below. **Only Hermes has a native local task
 scheduler adapter**; cloud-hosted tasks and most IDE/CLI agents expose no local pause/resume API,
@@ -170,7 +214,7 @@ empty catalog (advanced isolation/testing). Invalid ids are dropped, unknown kin
 - `commands`: executables checked (PATH or absolute path) to decide whether the provider is
   available for hooks.
 
-## CLI
+<h2 id="cli">⌨️ CLI</h2>
 
 ```
 game-mode on [--dry-run]   pause enabled cron jobs, unload local models, stop colima
@@ -183,7 +227,7 @@ game-mode --version | --help
 (60/120/180/240 s… by job order, `GAMECONSOLE_STAGGER_SECONDS` overrides the step); `off --now`
 resumes everything at once, and also flushes a pending queue when game mode is already off.
 
-## What game mode does
+<h2 id="game-mode">🎮 游戏模式做什么 / What game mode does</h2>
 
 | Step | Behaviour |
 |---|---|
@@ -212,7 +256,7 @@ it synchronously on the next memory call, the last logged startup took ~85 s and
 start attempt timed out after ~600 s (`RuntimeError: Failed to start the Hindsight daemon`). On a
 64 GB Mac the 2 GB saving is ~3 % with no memory pressure, so game mode never touches Hindsight.
 
-## Panel
+<h2 id="panel">🖥️ 面板 / Panel</h2>
 
 - Header: icon tile, `Game Console v1.4.0`, status pill (游戏模式 / 正常), refresh button and
   settings gear (top-right).
@@ -320,7 +364,7 @@ when (and only when) a readable queue has pending work, no game-mode state file 
 worker is alive. It adds no timer or new restore path: the worker's `flock` single-instance lock,
 game-mode-on check, and the op lock keep it from overlapping with manual `off --now` or the guard.
 
-## Energy design (why it is not flagged as "using significant energy")
+<h2 id="energy">⚡ 能耗设计 / Energy design (why it is not flagged as "using significant energy")</h2>
 
 v0.2.3 spawned ~6 subprocesses every 5 s (panel open) or 30 s (closed) — including `top -l 2` (two
 seconds of sampling each time) — and the LaunchAgent used `ProcessType Interactive`, blocking App Nap.
@@ -410,7 +454,7 @@ which is why it is off by default and documented in the help dialog. Footprint i
 `measure_energy.py <pid> [seconds]` reproduces a row. Note that a popover open/close causes a
 one-off SwiftUI teardown burst; idle steady state is the number above.
 
-## Build, test, verify
+<h2 id="verify">🧪 构建、测试与验证 / Build, test, verify</h2>
 
 ```bash
 cd GameConsole
@@ -596,7 +640,7 @@ all fixed (tests in `HelperTests.swift` / `RegressionTests.swift` / `WorkerGuard
 - Old `game-mode.json` / `game-mode-restore.json` formats are still readable.
 - LaunchAgent no longer sets `ProcessType Interactive`.
 
-## Version log
+<h2 id="changelog">📝 版本记录 / Version log</h2>
 
 Release version is `CFBundleShortVersionString` (`1.4.0`); `CFBundleVersion` is a monotonic build
 number (currently `5`) that increments with every build.
@@ -698,11 +742,11 @@ Bug-hunt pass over the shell script (dry-run deleted the restore queue, failed p
 orphaned, already-active jobs were resumed, failed resumes were dropped, corrupt queue crashed the
 worker, in-flight runs were not cancelled).
 
-## License
+<h2 id="license">📄 License</h2>
 
 MIT — see [LICENSE](LICENSE).
 
-## Welcome, Suggestions & Feedback / 欢迎、建议与反馈
+<h2 id="feedback">💬 欢迎、建议与反馈 / Welcome, Suggestions & Feedback</h2>
 
 **English** — Welcome, and thank you for trying Game Console! Suggestions, bug reports and feature ideas are all welcome — please open an issue on GitHub or email **[shenghaoyu766@gmail.com](mailto:shenghaoyu766@gmail.com)**. Tell me what works, what feels off, and what you'd like to see next; every piece of feedback helps make the project better.
 
