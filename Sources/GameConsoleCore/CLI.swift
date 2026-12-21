@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 
 public enum CLI {
-    static let version = "GameConsole 1.4.0"
+    static let version = "GameConsole 1.4.1"
     static let usageText = """
     \(version) (game-mode) — free CPU, GPU and RAM before a game session
     usage:
@@ -92,6 +92,7 @@ public enum CLI {
         case .locking: return nil
         case .pausingJobs: return "pausing jobs"
         case .unloadingModels: return "unloading models"
+        case .suspendingGateway: return "suspending Hermes gateway"
         case .stoppingColima: return "stopping colima"
         case .writingState: return "writing state"
         case .startingGuard: return "starting guard"
@@ -110,6 +111,9 @@ public enum CLI {
             out("mode: game mode ON since \(state.since)")
             for paused in state.pausedJobs {
                 out("  paused: \(paused.name) (\(paused.id))")
+            }
+            if state.gatewaySuspended {
+                out("Hermes gateway: suspended (launchd)")
             }
         } else {
             out("mode: normal")

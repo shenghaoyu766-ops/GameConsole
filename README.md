@@ -242,12 +242,12 @@ resumes everything at once, and also flushes a pending queue when game mode is a
 | Cron (optional) | Pauses **every** enabled job in `<HERMES_HOME>/cron/jobs.json` via `hermes cron cancel` + `hermes cron pause` (concurrently, max 4). No hardcoded job names. Already-disabled jobs are never touched. Per-job **protect** shield in the panel excludes a job. If `jobs.json` does not exist the cron step and guard are skipped (standalone use). |
 | Custom task hooks (optional) | Runs `pause`/`resume` argv hooks from the user catalog for available, unprotected providers when `暂停定时任务` is on. Each hook is recorded as a `provider:<id>` job and reuses the same staggered restore queue, retries, sleep re-stagger, protect shield and failure banner. Hook commands use argv arrays (no shell), 30 s timeout; a failed pause is a warning and is not recorded; hooks do not arm a guard. |
 | Guard (optional) | After pausing, a detached `--guard` process watches the cron and state directories (FSEvents + a 60 s safety tick). New or manually re-enabled unprotected jobs are paused within ~1 s and appended to `game-mode.json`. Runs until game mode is turned off. |
-| Local agents (optional) | When `优雅退出本地 Agent` is on, sends graceful quit to catalog apps/CLIs that are currently running (never force-kills; never targets Game Console or its ancestors; quit apps are not relaunched on exit). Off by default. |
+| Local agents (optional) | When `优雅退出本地 Agent` is on, sends graceful quit to catalog apps/CLIs that are currently running (never force-kills; never targets Game Console or its ancestors; quit apps are not relaunched on exit). A Hermes gateway managed by launchd (`~/Library/LaunchAgents/ai.hermes.gateway.plist`) is **unloaded with `launchctl bootout` instead of being killed**: otherwise launchd `KeepAlive` revives it seconds later and Hermes pushes "Gateway online" while game mode is still on. `launchctl bootstrap` reloads the plist on `off`. Off by default. |
 | Models | Unloads every `llama-server` runner (exact basename) and Splash's engine (`splash serve-native`, display name `Splash`) plus its Python server wrapper (`python -m server.server … --binary … --serve-record …`). SIGTERM goes to servers, standalone engines and runners first; Splash servers stop their engines gracefully, and any survivor is SIGKILLed after 2 s, re-verifying path + start time (pid-reuse safe). Only the engine is counted as a loaded model; the server wrapper holds no weights. |
 | Colima | If `colima status` says it is running, runs `colima stop` (~10–20 s) and records `colima_stopped`. |
-| State | `<HERMES_HOME>/state/game-mode.json`: `{version, on, since, paused_jobs:[{id,name}], colima_stopped, free_before, free_after}`. Written as soon as jobs are paused (before the slow model/colima work), so Ctrl-C or a crash never orphans paused jobs. |
+| State | `<HERMES_HOME>/state/game-mode.json`: `{version, on, since, paused_jobs:[{id,name}], colima_stopped, hermes_gateway_suspended, free_before, free_after}`. Written as soon as jobs are paused (before the slow model/colima work), so Ctrl-C or a crash never orphans paused jobs. The gateway flag is persisted before `launchctl bootout`, so a crash during the 5 s teardown still restores the gateway on `off`. |
 | Restore | `off` resumes only jobs that game mode paused and that are still disabled; jobs resumed by the user or removed are skipped. `hermes cron resume` is never called on an already-enabled job (it would re-arm a stale `next_run`). A failed resume is retried (+30 s, 6 attempts), parked for an hour once, and then dropped with a manual command log line. A sleep gap >90 s re-staggers remaining dues. |
-| Adoption | Running `on` while a restore queue is still draining adopts those jobs; the queue file is kept until the new state is durable, so a failed `on` never loses them. `colima_pending` is adopted too. |
+| Adoption | Running `on` while a restore queue is still draining adopts those jobs; the queue file is kept until the new state is durable, so a failed `on` never loses them. `colima_pending` and `hermes_gateway_pending` are adopted too. On `off`, the Hermes gateway is restored immediately (not staggered); if `bootstrap` fails it is queued and retried by the worker alongside jobs/colima. |
 
 Queue file: `game-mode-restore.json`; logs: `game-mode.log` / `game-mode-restore.log` (both rotate
 to `.1` at 2 MB). Corrupt state/queue/jobs files are never silently discarded: unreadable
@@ -266,7 +266,7 @@ start attempt timed out after ~600 s (`RuntimeError: Failed to start the Hindsig
 
 <h2 id="panel">🖥️ 面板 / Panel</h2>
 
-- Header: icon tile, `Game Console v1.4.0`, status pill (游戏模式 / 正常), refresh button and
+- Header: icon tile, `Game Console v1.4.1`, status pill (游戏模式 / 正常), refresh button and
   settings gear (top-right).
 - Three gradient ring gauges (CPU / GPU / 内存) with rounded monospaced digits and 0.3 s ease.
 - Meta chips: GPU 内存, Swap, colima 运行中/已停/未安装, 恢复排队 n.
@@ -650,8 +650,27 @@ all fixed (tests in `HelperTests.swift` / `RegressionTests.swift` / `WorkerGuard
 
 <h2 id="changelog">📝 版本记录 / Version log</h2>
 
-Release version is `CFBundleShortVersionString` (`1.4.0`); `CFBundleVersion` is a monotonic build
-number (currently `5`) that increments with every build.
+Release version is `CFBundleShortVersionString` (`1.4.1`); `CFBundleVersion` is a monotonic build
+number (currently `6`) that increments with every build.
+
+### 1.4.1 — 2026-12-21
+
+- Fixed the launchd/Hermes mobile notification bug: with **Quit local agents gracefully** on, the
+  gateway was killed with SIGTERM, launchd `KeepAlive` revived it ~5 s later, and Hermes pushed
+  "Gateway online — Hermes is back and ready" to the phone while game mode was still on.
+- `HermesGateway` now detects the user LaunchAgent `~/Library/LaunchAgents/ai.hermes.gateway.plist`,
+  unloads it with `launchctl bootout gui/<uid>/ai.hermes.gateway` (so KeepAlive cannot revive it),
+  records `hermes_gateway_suspended` in `game-mode.json` **before** bootout, and reloads it with
+  `launchctl bootstrap` when game mode ends. Generic agent-quit excludes the `hermes` process
+  provider while the gateway is launchd-managed so it can no longer fight launchd.
+- Gateway restore is immediate on `off` (not staggered), retries via `hermes_gateway_pending` in
+  the restore queue/worker if bootstrap fails, and is adopted by `on` when a previous restore is
+  still pending. `status` prints `Hermes gateway: suspended (launchd)`; progress shows
+  `Suspending Hermes gateway…`; settings help explains the behaviour.
+- Verified: 115 unit tests (8 new in `HermesGatewayTests`), 14/14 sandbox e2e (new scenario 14
+  covers launchd gateway bootout/bootstrap), 5/5 stress e2e, real-launchd dummy service test
+  (KeepAlive stayed down >4 s after `on`; bootstrap restored it on `off`), release build 0 warnings.
+  Production Swift 5,451 lines.
 
 ### 1.4.0 — 2026-12-19
 

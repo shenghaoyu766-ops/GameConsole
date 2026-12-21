@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sandboxed end-to-end tests for the GameConsole v1.4.0 `game-mode` CLI.
+"""Sandboxed end-to-end tests for the GameConsole v1.4.1 `game-mode` CLI.
 
 Runs the REAL GameConsole binary against a throwaway HERMES_HOME per scenario,
 with fake `hermes` (HERMES_BIN) and `colima` (GAMECONSOLE_COLIMA_BIN) wrappers,
@@ -1492,7 +1492,7 @@ def scenario_12(chk, binary):
     try:
         res = run_cli(sb, ["--version"], timeout=15)
         chk.check(res.rc == 0, "`--version` exits 0", res.describe())
-        chk.check("1.4.0" in res.text, "`--version` output contains '1.4.0'", res.describe())
+        chk.check("1.4.1" in res.text, "`--version` output contains '1.4.1'", res.describe())
     finally:
         cleanup_sandbox(sb)
 
@@ -1557,6 +1557,84 @@ def scenario_13(chk, binary):
         chk.check(not os.path.exists(sb.state_file), "state cleared after provider restore")
         chk.check(sb.job_map().get("j1", {}).get("enabled") is True,
                   "Hermes jobs restored alongside provider", resumed_jobs_before.get("j1"))
+    finally:
+        cleanup_sandbox(sb)
+
+
+def scenario_14(chk, binary):
+    """Hermes launchd gateway: bootout keeps it offline during game mode; bootstrap on off."""
+    sb = Sandbox(binary, default_jobs(), colima_running=False, stagger=1)
+    try:
+        label = "com.gameconsole.testgateway"
+        plist = os.path.join(sb.tmp, label + ".plist")
+        with open(plist, "w") as f:
+            f.write('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>'
+                    '<key>Label</key><string>%s</string></dict></plist>\n' % label)
+        loaded = os.path.join(sb.tmp, "gateway.loaded")
+        lc_log = os.path.join(sb.tmp, "launchctl.log")
+        fake_lc = os.path.join(sb.bin_dir, "launchctl")
+        sb._write_exec(fake_lc, (
+            "#!/bin/sh\n"
+            "STATE='%s'\nLOG='%s'\necho \"$@\" >> \"$LOG\"\n"
+            "case \"${1:-}\" in\n"
+            "  print) if [ -f \"$STATE\" ]; then echo loaded; exit 0; fi; "
+            "echo 'Could not find service' >&2; exit 113 ;;\n"
+            "  bootout) rm -f \"$STATE\"; exit 0 ;;\n"
+            "  bootstrap) touch \"$STATE\"; exit 0 ;;\n"
+            "esac\nexit 2\n" % (loaded, lc_log)
+        ))
+        with open(loaded, "w") as f:
+            f.write("")
+        atomic_write_json(os.path.join(sb.state_dir, "game-mode-agents.json"), {
+            "version": 1, "replace_builtin": True, "providers": [],
+        })
+        atomic_write_json(os.path.join(sb.state_dir, "game-console-settings.json"), {
+            "pauseCron": False, "unloadModels": False, "stopColima": False,
+            "quitAgentApps": True, "staggeredRestore": False, "language": "en",
+        })
+        sb.env.update({
+            "GAMECONSOLE_GATEWAY_PLIST": plist,
+            "GAMECONSOLE_GATEWAY_LABEL": label,
+            "GAMECONSOLE_LAUNCHCTL_BIN": fake_lc,
+            "GAMECONSOLE_GATEWAY_TIMEOUT": "1",
+        })
+
+        dry = run_cli(sb, ["on", "--dry-run"], timeout=20)
+        chk.require(dry.rc == 0, "gateway dry-run exits 0", dry.describe())
+        chk.check("plan  suspend Hermes gateway (launchd)" in dry.out,
+                  "dry-run plans the launchd gateway suspension", dry.describe())
+        chk.check(os.path.exists(loaded), "dry-run leaves the fake gateway loaded", dry.describe())
+
+        res = run_cli(sb, ["on"], timeout=25)
+        chk.require(res.rc == 0, "`on` with launchd gateway exits 0", res.describe())
+        chk.check("suspend Hermes gateway (launchd)" in res.out,
+                  "`on` logs the launchd gateway suspension", res.describe())
+        chk.check(not os.path.exists(loaded), "`on` unloads the fake gateway", res.describe())
+        state = sb.read_state() or {}
+        chk.check(state.get("hermes_gateway_suspended") is True,
+                  "state records hermes_gateway_suspended", state)
+        time.sleep(1.5)
+        chk.check(not os.path.exists(loaded),
+                  "fake gateway stays unloaded (no bootstrap during game mode)")
+        st = run_cli(sb, ["status"], timeout=15)
+        chk.check("Hermes gateway: suspended (launchd)" in st.out,
+                  "status reports the suspended gateway", st.describe())
+
+        off = run_cli(sb, ["off", "--now"], timeout=25)
+        chk.require(off.rc == 0, "`off --now` restores the gateway", off.describe())
+        chk.check("resume Hermes gateway (launchd)" in off.out,
+                  "`off` logs the launchd gateway restore", off.describe())
+        chk.check(os.path.exists(loaded), "`off` bootstraps the fake gateway again", off.describe())
+        chk.check(not os.path.exists(sb.state_file), "state cleared after gateway restore")
+        try:
+            with open(lc_log) as f:
+                log_text = f.read()
+        except OSError:
+            log_text = ""
+        chk.check("bootout gui/" in log_text and label in log_text,
+                  "fake launchctl received bootout for the gateway label", log_text)
+        chk.check("bootstrap gui/" in log_text and plist in log_text,
+                  "fake launchctl received bootstrap with the plist", log_text)
     finally:
         cleanup_sandbox(sb)
 
@@ -1629,9 +1707,11 @@ def main(argv):
         runner.run("9. on --dry-run: plan only, no mutation", lambda c: scenario_9(c, binary))
         runner.run("10. idempotent off with nothing on", lambda c: scenario_10(c, binary))
         runner.run("11. unknown flag exits 2", lambda c: scenario_11(c, binary))
-        runner.run("12. --version prints 1.4.0", lambda c: scenario_12(c, binary))
+        runner.run("12. --version prints 1.4.1", lambda c: scenario_12(c, binary))
         runner.run("13. custom agent hook + optional graceful quit",
                    lambda c: scenario_13(c, binary))
+        runner.run("14. launchd Hermes gateway suspend/resume",
+                   lambda c: scenario_14(c, binary))
     except KeyboardInterrupt:
         print("\nInterrupted.")
         return 130

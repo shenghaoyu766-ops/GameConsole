@@ -23,7 +23,8 @@ enum AgentControl {
         return args.contains { needles.contains(ProcessTable.baseName($0).lowercased()) }
     }
 
-    static func quitTargets(_ providers: [AgentProvider])
+    static func quitTargets(_ providers: [AgentProvider],
+                            excludingProcessProviderIDs: Set<String> = [])
         -> (apps: [NSRunningApplication], processes: [ProcessTarget]) {
         let candidates = providers.filter {
             $0.kind != "cloud" && (!$0.apps.isEmpty || !$0.processes.isEmpty)
@@ -46,7 +47,9 @@ enum AgentControl {
                 }
             }
         }
-        let procProviders = candidates.filter { !$0.processes.isEmpty }
+        let procProviders = candidates.filter {
+            !$0.processes.isEmpty && !excludingProcessProviderIDs.contains($0.id)
+        }
         var processes: [ProcessTarget] = []
         let needles = Set(procProviders.flatMap { $0.processes.map { $0.lowercased() } })
         let runtimes: Set<String> = ["node", "bun", "deno", "python", "python3", "sh", "bash", "zsh",
@@ -70,15 +73,17 @@ enum AgentControl {
         return (apps, processes)
     }
 
-    static func quitPlan(_ providers: [AgentProvider]) -> [String] {
-        let targets = quitTargets(providers)
+    static func quitPlan(_ providers: [AgentProvider],
+                         excludingProcessProviderIDs: Set<String> = []) -> [String] {
+        let targets = quitTargets(providers, excludingProcessProviderIDs: excludingProcessProviderIDs)
         let appNames = targets.apps.map { ($0.localizedName ?? $0.bundleIdentifier ?? "app") + " (app)" }
         let procNames = targets.processes.map { "\($0.name) (pid \($0.identity.pid))" }
         return appNames + procNames
     }
 
-    static func quitLocalAgents(_ providers: [AgentProvider], log: (String) -> Void) {
-        let targets = quitTargets(providers)
+    static func quitLocalAgents(_ providers: [AgentProvider], log: (String) -> Void,
+                                excludingProcessProviderIDs: Set<String> = []) {
+        let targets = quitTargets(providers, excludingProcessProviderIDs: excludingProcessProviderIDs)
         if targets.apps.isEmpty && targets.processes.isEmpty {
             log("skip  no running local agent apps/processes")
             return

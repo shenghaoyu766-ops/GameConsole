@@ -100,6 +100,21 @@ extension GameEngine {
                 Self.applyWakeRestagger(&queue, now: loopNow, staggerBase: staggerBase())
                 JobStore.queueLog(env, "wake detected (gap \(Int(gap))s); re-staggered \(count) job(s)")
             }
+            if queue.gatewayPending {
+                switch HermesGateway.resume(env) {
+                case .resumed:
+                    queue.gatewayPending = false
+                    JobStore.queueLog(env, "resume Hermes gateway (launchd) ok")
+                case .alreadyRunning:
+                    queue.gatewayPending = false
+                    JobStore.queueLog(env, "skip  Hermes gateway (already running)")
+                case .notManaged:
+                    queue.gatewayPending = false
+                    JobStore.queueLog(env, "warn  Hermes gateway service not found; dropping gateway from queue")
+                case .failed:
+                    JobStore.queueLog(env, "Hermes gateway: not up yet, retrying next tick")
+                }
+            }
             if queue.colimaPending {
                 if env.colimaBin != nil {
                     if (ProcessRunner.colimaStatus(env) ?? 1) != 0 {
@@ -140,7 +155,7 @@ extension GameEngine {
             remaining.sort { $0.order < $1.order }
             queue.pending = remaining
             queue.lastTick = Date().timeIntervalSince1970
-            if queue.pending.isEmpty && !queue.colimaPending {
+            if queue.pending.isEmpty && !queue.colimaPending && !queue.gatewayPending {
                 JobStore.deleteFile(env.queueFile)
                 JobStore.queueLog(env, "queue complete")
                 return 0

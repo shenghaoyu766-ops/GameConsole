@@ -50,7 +50,8 @@ public final class GameEngine {
         let fm = FileManager.default
         guard fm.fileExists(atPath: env.queueFile.path),
               !fm.fileExists(atPath: env.stateFile.path),
-              let queue = JobStore.loadQueue(env), !queue.pending.isEmpty || queue.colimaPending,
+              let queue = JobStore.loadQueue(env),
+              !queue.pending.isEmpty || queue.colimaPending || queue.gatewayPending,
               !workerRunning() else { return false }
         return ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env) > 0
     }
@@ -112,6 +113,7 @@ public final class GameEngine {
             // durable, so a failed or interrupted turn-on can never orphan those jobs.
             var adopted: [PausedJob] = []
             var adoptedColimaPending = false
+            var adoptedGatewayPending = false
             var queueUnreadable = false
             let queueExists = fm.fileExists(atPath: env.queueFile.path)
             if queueExists {
@@ -119,6 +121,7 @@ public final class GameEngine {
                     adopted = dedupePaused(q.pending.sorted { $0.order < $1.order }
                         .map { PausedJob(id: $0.id, name: $0.name) })
                     adoptedColimaPending = q.colimaPending
+                    adoptedGatewayPending = q.gatewayPending
                 } else {
                     queueUnreadable = true
                 }
@@ -158,6 +161,7 @@ public final class GameEngine {
                 }
                 if !adopted.isEmpty { log("plan  adopt \(adopted.count) pending restore job(s)") }
                 if adoptedColimaPending { log("plan  keep colima restore pending") }
+                if adoptedGatewayPending { log("plan  keep Hermes gateway restore pending") }
                 if queueUnreadable { log("plan  move unreadable restore queue to .bad") }
                 if settings.unloadModels {
                     let modelCount = ProcessTable.localModelProcesses().count
@@ -166,7 +170,14 @@ public final class GameEngine {
                     log("plan  skip model unload (disabled in settings)")
                 }
                 if settings.quitAgentApps {
-                    let plan = AgentControl.quitPlan(catalog.providers)
+                    let managedGateway = HermesGateway.isManaged(env)
+                    if managedGateway && HermesGateway.isLoaded(env) {
+                        log("plan  suspend Hermes gateway (launchd)")
+                    }
+                    let plan = AgentControl.quitPlan(
+                        catalog.providers,
+                        excludingProcessProviderIDs: managedGateway ? ["hermes"] : []
+                    )
                     log(plan.isEmpty ? "plan  quit local agents: none running"
                         : "plan  quit local agents: \(plan.count) (\(plan.joined(separator: ", ")))")
                 } else {
@@ -233,7 +244,8 @@ public final class GameEngine {
             // crash) still leaves every paused job tracked and restorable.
             progress?(.writingState)
             let interim = GameState(on: true, since: since, pausedJobs: pausedJobs,
-                                    colimaStopped: false, freeBefore: before, freeAfter: nil)
+                                    colimaStopped: false, freeBefore: before, freeAfter: nil,
+                                    gatewaySuspended: adoptedGatewayPending)
             guard JobStore.saveState(env, interim) else {
                 log("error  could not write state file; rolling back paused jobs")
                 rollbackResume(pausedOK, log: log)
@@ -255,8 +267,32 @@ public final class GameEngine {
             } else {
                 log("skip  model unload disabled in settings")
             }
+            var gatewaySuspended = adoptedGatewayPending
             if settings.quitAgentApps {
-                AgentControl.quitLocalAgents(catalog.providers, log: log)
+                let managedGateway = HermesGateway.isManaged(env)
+                if managedGateway && HermesGateway.isLoaded(env) {
+                    gatewaySuspended = true
+                    var marked = interim
+                    marked.gatewaySuspended = true
+                    _ = JobStore.saveState(env, marked)
+                    progress?(.suspendingGateway)
+                    switch HermesGateway.suspend(env) {
+                    case .suspended:
+                        log("suspend Hermes gateway (launchd)")
+                    case .notRunning:
+                        log("skip  Hermes gateway not running")
+                    case .notManaged:
+                        log("warn  Hermes gateway is not managed by launchd")
+                    case .failed(let why):
+                        log("warn  could not suspend Hermes gateway: \(why)")
+                    }
+                }
+                // Launcher-managed Hermes processes are handled above; killing them through
+                // AgentControl would let launchd revive the gateway seconds later.
+                AgentControl.quitLocalAgents(
+                    catalog.providers, log: log,
+                    excludingProcessProviderIDs: managedGateway ? ["hermes"] : []
+                )
             } else {
                 log("skip  local agent quit disabled in settings")
             }
@@ -304,7 +340,8 @@ public final class GameEngine {
             }
             let after = sampler.freeMemoryPercent()
             let finalState = GameState(on: true, since: since, pausedJobs: pausedJobs,
-                                       colimaStopped: colimaStopped, freeBefore: before, freeAfter: after)
+                                       colimaStopped: colimaStopped, freeBefore: before, freeAfter: after,
+                                       gatewaySuspended: gatewaySuspended)
             if !JobStore.saveState(env, finalState) {
                 log("warn  could not update state after the model/colima step")
             }
@@ -417,6 +454,20 @@ public final class GameEngine {
                 }
             }
             stopWorker(waitUpTo: 1.5)
+            var gatewayPending = false
+            if state.gatewaySuspended {
+                switch HermesGateway.resume(env) {
+                case .resumed:
+                    log("resume Hermes gateway (launchd)")
+                case .alreadyRunning:
+                    log("skip  Hermes gateway already running")
+                case .notManaged:
+                    log("warn  Hermes gateway service not found; dropping gateway restore")
+                case .failed(let why):
+                    gatewayPending = true
+                    log("warn  could not resume Hermes gateway: \(why); queued for retry")
+                }
+            }
             if immediate {
                 var failed: [PausedJob] = []
                 if candidates.isEmpty {
@@ -433,7 +484,8 @@ public final class GameEngine {
                                  due: start + Double(base * (index + 1)), attempts: 0)
                     }
                     let queue = RestoreQueue(version: 2, started: start, lastTick: start,
-                                             colimaPending: false, pending: pending)
+                                             colimaPending: false, pending: pending,
+                                             gatewayPending: gatewayPending)
                     if JobStore.saveQueue(env, queue) {
                         JobStore.deleteFile(env.stateFile)
                         let workerPID = ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env)
@@ -448,14 +500,17 @@ public final class GameEngine {
                     log("error  could not write the retry queue; state kept — try again")
                     return finish(false)
                 }
-                if colimaPending {
+                if colimaPending || gatewayPending {
                     let stamp = nowEpoch()
                     let queue = RestoreQueue(version: 2, started: stamp, lastTick: stamp,
-                                             colimaPending: true, pending: [])
+                                             colimaPending: colimaPending, pending: [],
+                                             gatewayPending: gatewayPending)
                     if JobStore.saveQueue(env, queue) {
                         JobStore.deleteFile(env.stateFile)
                         let workerPID = ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env)
-                        log("warn  colima start failed; queued for retry")
+                        let pendingItems = [colimaPending ? "colima" : nil, gatewayPending ? "Hermes gateway" : nil]
+                            .compactMap { $0 }.joined(separator: " + ")
+                        log("warn  \(pendingItems) restore failed; queued for retry")
                         if workerPID <= 0 {
                             log("warn  could not start restore worker; run \"game-mode off --now\" to retry")
                         }
@@ -463,7 +518,7 @@ public final class GameEngine {
                         log("free memory now: \(freeMemoryString())")
                         return finish(true)
                     }
-                    log("error  could not write the retry queue for colima; state kept — try again")
+                    log("error  could not write the retry queue; state kept — try again")
                     return finish(false)
                 }
                 JobStore.deleteFile(env.queueFile)
@@ -472,7 +527,7 @@ public final class GameEngine {
                 log("free memory now: \(freeMemoryString())")
                 return finish(true)
             }
-            if candidates.isEmpty && !colimaPending {
+            if candidates.isEmpty && !colimaPending && !gatewayPending {
                 JobStore.deleteFile(env.queueFile)
                 JobStore.deleteFile(env.stateFile)
                 log("no paused jobs left to restore")
@@ -487,13 +542,15 @@ public final class GameEngine {
                          due: start + Double(base * (index + 1)), attempts: 0)
             }
             let queue = RestoreQueue(version: 2, started: start, lastTick: start,
-                                     colimaPending: colimaPending, pending: pending)
+                                     colimaPending: colimaPending, pending: pending,
+                                     gatewayPending: gatewayPending)
             ensureStateDir()
             guard JobStore.saveQueue(env, queue) else {
                 log("error  could not write restore queue; state kept — try again")
                 return finish(false)
             }
-            log("restore queue: \(pending.count) job(s), colima \(colimaPending ? "queued" : "already up")")
+            let gatewaySuffix = state.gatewaySuspended ? ", gateway \(gatewayPending ? "queued" : "up")" : ""
+            log("restore queue: \(pending.count) job(s), colima \(colimaPending ? "queued" : "already up")\(gatewaySuffix)")
             // Delete the state before arming the worker: the worker drops the queue if it sees state.
             JobStore.deleteFile(env.stateFile)
             let workerPID = ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env)
@@ -543,6 +600,20 @@ public final class GameEngine {
             jobs = []
         }
         stopWorker(waitUpTo: 1.5)
+        var gatewayStillPending = false
+        if queue.gatewayPending {
+            switch HermesGateway.resume(env) {
+            case .resumed:
+                log("resume Hermes gateway (launchd)")
+            case .alreadyRunning:
+                log("skip  Hermes gateway already running")
+            case .notManaged:
+                log("warn  Hermes gateway service not found; dropping gateway restore")
+            case .failed(let why):
+                gatewayStillPending = true
+                log("warn  could not resume Hermes gateway: \(why); will retry")
+            }
+        }
         var jobByID: [String: JobInfo] = [:]
         for job in jobs where jobByID[job.id] == nil {
             jobByID[job.id] = job
@@ -596,7 +667,7 @@ public final class GameEngine {
                 log("warn  colima not installed; dropping colima from queue")
             }
         }
-        if !failed.isEmpty || colimaStillPending {
+        if !failed.isEmpty || colimaStillPending || gatewayStillPending {
             let start = nowEpoch()
             let base = staggerBase()
             let pending = failed.enumerated().map { index, pj in
@@ -604,10 +675,16 @@ public final class GameEngine {
                          due: start + Double(base * (index + 1)), attempts: 0)
             }
             let retry = RestoreQueue(version: 2, started: start, lastTick: start,
-                                     colimaPending: colimaStillPending, pending: pending)
+                                     colimaPending: colimaStillPending, pending: pending,
+                                     gatewayPending: gatewayStillPending)
             if JobStore.saveQueue(env, retry) {
                 let workerPID = ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env)
-                log("warn  \(failed.count) job(s) could not resume now; queued for retry")
+                if !failed.isEmpty {
+                    log("warn  \(failed.count) job(s) could not resume now; queued for retry")
+                }
+                if gatewayStillPending {
+                    log("warn  Hermes gateway still down; queued for retry")
+                }
                 if workerPID <= 0 {
                     log("warn  could not start restore worker; run \"game-mode off --now\" to retry")
                 }
@@ -759,11 +836,13 @@ public final class GameEngine {
         let base = staggerBase()
         var existingPending: [QueueJob] = []
         var existingColimaPending = false
+        var existingGatewayPending = false
         var existingStarted = start
         if fm.fileExists(atPath: env.queueFile.path) {
             if let q = JobStore.loadQueue(env) {
                 existingPending = q.pending
                 existingColimaPending = q.colimaPending
+                existingGatewayPending = q.gatewayPending
                 existingStarted = q.started
             } else {
                 moveToBad(env.queueFile)
@@ -781,7 +860,8 @@ public final class GameEngine {
         }
         pending.sort { $0.order < $1.order }
         let queue = RestoreQueue(version: 2, started: existingStarted, lastTick: start,
-                                 colimaPending: existingColimaPending, pending: pending)
+                                 colimaPending: existingColimaPending, pending: pending,
+                                 gatewayPending: existingGatewayPending)
         return JobStore.saveQueue(env, queue)
     }
     /// If a restore queue is still pending but no worker is alive (e.g. a failed turn-on stopped

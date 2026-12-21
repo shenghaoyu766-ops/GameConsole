@@ -11,7 +11,7 @@ struct SettingsView: View {
     @State private var helpMessage = ""
     private var lang: AppLanguage { model.language }
     private var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.4.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.4.1"
     }
     private var projectURL: URL? {
         guard let raw = Bundle.main.object(forInfoDictionaryKey: "GCProjectURL") as? String, !raw.isEmpty else { return nil }
@@ -213,8 +213,8 @@ struct SettingsView: View {
             return lang.pick("进入游戏模式时停止正在运行的 colima 虚拟机，退出时重新启动。",
                              "Stop the running colima VM when game mode starts and start it again on exit.")
         case .quitAgentApps:
-            return lang.pick("默认关闭。开启后向检测到的本地 Agent 桌面应用/CLI 发送优雅退出请求，不强制结束，可能中断未保存工作；退出后不会自动重开；云端任务不受影响。",
-                             "Off by default. Gracefully asks detected local agent apps/CLIs to quit; never force-kills, may interrupt unsaved work; quit apps are not relaunched on exit; cloud tasks are untouched.")
+            return lang.pick("默认关闭。开启后向检测到的本地 Agent 桌面应用/CLI 发送优雅退出请求，不强制结束，可能中断未保存工作；受 launchd 托管的 Hermes 网关会先卸载并保持离线，退出游戏模式时重新加载；其他退出的应用不会自动重开；云端任务不受影响。",
+                             "Off by default. Gracefully asks detected local agent apps/CLIs to quit; never force-kills, may interrupt unsaved work; a launchd-managed Hermes gateway is unloaded and kept offline until game mode ends, then reloaded; other quit apps are not relaunched; cloud tasks are untouched.")
         case .staggeredRestore:
             return lang.pick("退出游戏模式时逐个恢复任务，避免同时恢复造成 CPU/磁盘占用突增。",
                              "Restore tasks one by one when leaving game mode to avoid a CPU/disk spike.")

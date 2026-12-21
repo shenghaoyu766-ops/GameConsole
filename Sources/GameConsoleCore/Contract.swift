@@ -112,14 +112,17 @@ public struct GameState: Equatable, Sendable {
     public var colimaStopped: Bool
     public var freeBefore: Int?
     public var freeAfter: Int?
+    public var gatewaySuspended: Bool
     public init(on: Bool = true, since: String = "", pausedJobs: [PausedJob] = [],
-                colimaStopped: Bool = false, freeBefore: Int? = nil, freeAfter: Int? = nil) {
+                colimaStopped: Bool = false, freeBefore: Int? = nil, freeAfter: Int? = nil,
+                gatewaySuspended: Bool = false) {
         self.on = on
         self.since = since
         self.pausedJobs = pausedJobs
         self.colimaStopped = colimaStopped
         self.freeBefore = freeBefore
         self.freeAfter = freeAfter
+        self.gatewaySuspended = gatewaySuspended
     }
 }
 
@@ -214,6 +217,7 @@ public enum ProgressStage: String, Sendable {
     case locking
     case pausingJobs
     case unloadingModels
+    case suspendingGateway
     case stoppingColima
     case writingState
     case startingGuard

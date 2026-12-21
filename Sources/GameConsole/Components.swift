@@ -397,6 +397,7 @@ extension ProgressStage {
         case .locking: return language.pick("准备中…", "Preparing…")
         case .pausingJobs: return language.pick("暂停定时任务…", "Pausing scheduled tasks…")
         case .unloadingModels: return language.pick("卸载本地模型…", "Unloading local models…")
+        case .suspendingGateway: return language.pick("暂停 Hermes 网关…", "Suspending Hermes gateway…")
         case .stoppingColima: return language.pick("停止 colima（约 20 秒）…", "Stopping colima (~20 s)…")
         case .writingState: return language.pick("写入状态…", "Writing state…")
         case .startingGuard: return language.pick("启动守护…", "Starting guard…")

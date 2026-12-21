@@ -68,6 +68,7 @@ struct RestoreQueue: Equatable {
     var lastTick: Double
     var colimaPending: Bool
     var pending: [QueueJob]
+    var gatewayPending: Bool = false
 }
 
 // MARK: - Store
@@ -136,6 +137,7 @@ enum JobStore {
             "since": state.since,
             "paused_jobs": state.pausedJobs.map { ["id": $0.id, "name": $0.name] as [String: Any] },
             "colima_stopped": state.colimaStopped,
+            "hermes_gateway_suspended": state.gatewaySuspended,
         ]
         if let before = state.freeBefore { obj["free_before"] = before }
         if let after = state.freeAfter { obj["free_after"] = after }
@@ -165,7 +167,8 @@ enum JobStore {
             pausedJobs: paused,
             colimaStopped: (obj["colima_stopped"] as? Bool) ?? false,
             freeBefore: intValue(obj["free_before"]),
-            freeAfter: intValue(obj["free_after"])
+            freeAfter: intValue(obj["free_after"]),
+            gatewaySuspended: (obj["hermes_gateway_suspended"] as? Bool) ?? false
         )
     }
     static func loadState(_ env: HermesEnv) -> GameState? {
@@ -193,6 +196,7 @@ enum JobStore {
             "started": queue.started,
             "last_tick": queue.lastTick,
             "colima_pending": queue.colimaPending,
+            "hermes_gateway_pending": queue.gatewayPending,
             "pending": pending,
         ]
         return (try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])) ?? Data()
@@ -204,6 +208,7 @@ enum JobStore {
         let started = doubleValue(obj["started"]) ?? 0
         let lastTick = doubleValue(obj["last_tick"]) ?? started
         let colima = (obj["colima_pending"] as? Bool) ?? false
+        let gateway = (obj["hermes_gateway_pending"] as? Bool) ?? false
         guard let rawPending = obj["pending"] as? [Any] else { return nil }
         var pending: [QueueJob] = []
         var seen = Set<String>()
@@ -226,7 +231,8 @@ enum JobStore {
             started: started,
             lastTick: lastTick,
             colimaPending: colima,
-            pending: pending
+            pending: pending,
+            gatewayPending: gateway
         )
     }
     static func loadQueue(_ env: HermesEnv) -> RestoreQueue? {
