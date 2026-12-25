@@ -6,6 +6,17 @@ import Darwin
 extension GameEngine {
     static let sleepGapThreshold: Double = 90
     static let maxResumeAttempts = 6
+    /// Acquire the operation lock only for file critical sections. A busy lock is retried without
+    /// holding it, so slow gateway, colima, and Hermes work never blocks turn on/off.
+    func withRestoreOpLock<T>(_ body: () -> T) -> T {
+        while true {
+            if let lock = FileLock(path: env.opLockFile), lock.lockNonBlocking() {
+                defer { lock.release() }
+                return body()
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
     /// Re-stagger every remaining job after a sleep gap: due = now + base * (i + 1), attempts reset.
     static func applyWakeRestagger(_ queue: inout RestoreQueue, now: Double, staggerBase: Int) {
         let sorted = queue.pending.sorted { $0.order < $1.order }
@@ -81,15 +92,25 @@ extension GameEngine {
         JobStore.queueLog(env, "worker start")
         while true {
             // Only a readable state with on == true means game mode was re-enabled.
-            if let state = JobStore.loadState(env), state.on {
-                JobStore.deleteFile(env.queueFile)
+            let snapshot = withRestoreOpLock { () -> (GameState?, Bool, RestoreQueue?) in
+                let state = JobStore.loadState(env)
+                let exists = fm.fileExists(atPath: env.queueFile.path)
+                let queue = exists ? JobStore.loadQueue(env) : nil
+                if let state, state.on {
+                    JobStore.deleteFile(env.queueFile)
+                }
+                return (state, exists, queue)
+            }
+            if let state = snapshot.0, state.on {
                 JobStore.queueLog(env, "game mode re-enabled; dropping the restore queue")
                 return 0
             }
-            guard fm.fileExists(atPath: env.queueFile.path) else { return 0 }
-            guard var queue = JobStore.loadQueue(env) else {
-                JobStore.deleteFile(env.queueBadFile)
-                try? fm.moveItem(at: env.queueFile, to: env.queueBadFile)
+            guard snapshot.1 else { return 0 }
+            guard var queue = snapshot.2 else {
+                withRestoreOpLock {
+                    JobStore.deleteFile(env.queueBadFile)
+                    try? fm.moveItem(at: env.queueFile, to: env.queueBadFile)
+                }
                 JobStore.queueLog(env, "queue unreadable; moved to game-mode-restore.bad")
                 return 0
             }
@@ -156,11 +177,11 @@ extension GameEngine {
             queue.pending = remaining
             queue.lastTick = Date().timeIntervalSince1970
             if queue.pending.isEmpty && !queue.colimaPending && !queue.gatewayPending {
-                JobStore.deleteFile(env.queueFile)
+                withRestoreOpLock { JobStore.deleteFile(env.queueFile) }
                 JobStore.queueLog(env, "queue complete")
                 return 0
             }
-            if !JobStore.saveQueue(env, queue) {
+            if !withRestoreOpLock({ JobStore.saveQueue(env, queue) }) {
                 JobStore.queueLog(env, "could not save restore queue; retrying")
             }
             let t = Date().timeIntervalSince1970

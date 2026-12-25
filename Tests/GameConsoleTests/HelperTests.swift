@@ -5,6 +5,17 @@ import Darwin
 
 final class HelperTests: GameConsoleTestCase {
 
+    func testWritePIDRetriesPartialWrites() {
+        let expected = Array("12345\n".utf8)
+        var output: [UInt8] = []
+        XCTAssertTrue(FileLock.writeAll(expected) { pointer, remaining in
+            let count = min(2, remaining)
+            output.append(contentsOf: UnsafeRawBufferPointer(start: pointer, count: count))
+            return count
+        })
+        XCTAssertEqual(output, expected)
+    }
+
     // MARK: Sampler pure helpers
 
     func testPerProcessCPUPercentMath() {

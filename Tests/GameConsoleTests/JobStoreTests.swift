@@ -151,7 +151,7 @@ final class JobStoreTests: GameConsoleTestCase {
                 QueueJob(id: "b", name: "Beta", order: 1, due: 1120, attempts: 0),
             ]
         )
-        let data = JobStore.encodeQueue(queue)
+        let data = try XCTUnwrap(JobStore.encodeQueue(queue))
         XCTAssertEqual(JobStore.decodeQueue(data), queue)
 
         let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -174,5 +174,17 @@ final class JobStoreTests: GameConsoleTestCase {
 
         XCTAssertNil(JobStore.decodeQueue(Data("garbage".utf8)))
         XCTAssertNil(JobStore.decodeQueue(Data(#"{"pending": "nope"}"#.utf8)))
+    }
+
+    func testEncodingFailureDoesNotWriteStateOrQueue() throws {
+        let fixture = try makeFixture(colima: false)
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(on: true, since: "now")))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.env.stateFile.path))
+        JobStore.deleteFile(fixture.env.stateFile)
+        let stamp = Date().timeIntervalSince1970
+        let invalidQueue = RestoreQueue(started: stamp, lastTick: .infinity,
+                                        colimaPending: false, pending: [])
+        XCTAssertFalse(JobStore.saveQueue(fixture.env, invalidQueue))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.env.queueFile.path))
     }
 }

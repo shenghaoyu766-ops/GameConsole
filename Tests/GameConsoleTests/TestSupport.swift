@@ -129,6 +129,7 @@ final class TestFixture {
         ;;
       start)
         echo "start" >> "$LOG"
+        if [ -n "$FAKE_COLIMA_START_DELAY" ]; then sleep "$FAKE_COLIMA_START_DELAY"; fi
         touch "$RUN"
         exit 0
         ;;

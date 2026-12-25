@@ -41,7 +41,26 @@ final class FileLock {
         _ = ftruncate(fd, 0)
         _ = lseek(fd, 0, SEEK_SET)
         let bytes = Array((text + "\n").utf8)
-        _ = bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        _ = Self.writeAll(bytes) { pointer, count in write(fd, pointer, count) }
+    }
+    /// Write all bytes even when the underlying descriptor accepts only part of a buffer.
+    @discardableResult
+    static func writeAll(_ bytes: [UInt8], writeChunk: (UnsafeRawPointer, Int) -> Int) -> Bool {
+        bytes.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return bytes.isEmpty }
+            var offset = 0
+            while offset < raw.count {
+                let written = writeChunk(base.advanced(by: offset), raw.count - offset)
+                if written > 0 {
+                    offset += written
+                } else if written < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
     }
     func release() {
         guard fd >= 0 else { return }

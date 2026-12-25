@@ -57,25 +57,24 @@ extension GameEngine {
         ensureStateDir()
         let fm = FileManager.default
         if !fm.fileExists(atPath: env.stateFile.path) {
-            return rollbackPendingAndExit()
+            return rollbackPendingAndExit(lockHeld: false)
         }
-        guard let state = JobStore.loadState(env) else {
+        guard JobStore.loadState(env) != nil else {
             appendAction(["guard: state file unreadable; waiting"])
             return false
         }
-        if !state.on { return rollbackPendingAndExit() }
         // Take the op lock BEFORE pausing: an in-progress `off --now` holds this lock while it
         // resumes jobs, so the guard can never race it into re-pausing jobs it just resumed.
         guard let lock = FileLock(path: env.opLockFile), lock.lockExclusive(timeout: 10) else {
             return false // guardPendingJobs is kept and retried on the next pass
         }
         defer { lock.release() }
-        if !fm.fileExists(atPath: env.stateFile.path) { return rollbackPendingAndExit() }
+        if !fm.fileExists(atPath: env.stateFile.path) { return rollbackPendingAndExit(lockHeld: true) }
         guard let freshState = JobStore.loadState(env) else {
             appendAction(["guard: state file unreadable; waiting"])
             return false
         }
-        if !freshState.on { return rollbackPendingAndExit() }
+        if !freshState.on { return rollbackPendingAndExit(lockHeld: true) }
         // Hermes is optional: a missing jobs.json means there is no cron integration to guard.
         if !fm.fileExists(atPath: env.jobsFile.path) { return false }
         guard let jobs = JobStore.loadJobsChecked(env) else {
@@ -130,7 +129,16 @@ extension GameEngine {
     }
     /// Resume any guard-pending jobs before exiting. If a resume fails, hand the jobs to the
     /// restore queue; if even that fails keep them pending and stay alive to retry (returns false).
-    private func rollbackPendingAndExit() -> Bool {
+    private func rollbackPendingAndExit(lockHeld: Bool) -> Bool {
+        var acquiredLock: FileLock?
+        if !lockHeld {
+            guard let lock = FileLock(path: env.opLockFile), lock.lockExclusive(timeout: 10) else {
+                appendAction(["guard: operation lock busy; rollback will retry"])
+                return false
+            }
+            acquiredLock = lock
+        }
+        defer { acquiredLock?.release() }
         guard !guardPendingJobs.isEmpty else { return true }
         var lines: [String] = []
         let pending = guardPendingJobs

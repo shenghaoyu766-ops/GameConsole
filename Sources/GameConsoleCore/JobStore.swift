@@ -130,7 +130,7 @@ enum JobStore {
         isProtected(job, ids: Set(list.protectedIds), names: Set(list.protectedNames))
     }
     // MARK: Game state
-    static func encodeState(_ state: GameState) -> Data {
+    static func encodeState(_ state: GameState) -> Data? {
         var obj: [String: Any] = [
             "version": 2,
             "on": state.on,
@@ -141,7 +141,7 @@ enum JobStore {
         ]
         if let before = state.freeBefore { obj["free_before"] = before }
         if let after = state.freeAfter { obj["free_after"] = after }
-        return (try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])) ?? Data()
+        return try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
     }
     /// Decodes both the v2 format and the legacy v0.2.3 shape (extra keys ignored).
     /// Requires `on` (Bool) and `paused_jobs` (array of objects with a non-empty id); any
@@ -177,10 +177,13 @@ enum JobStore {
     }
     @discardableResult
     static func saveState(_ env: HermesEnv, _ state: GameState) -> Bool {
-        writeAtomic(env, encodeState(state), to: env.stateFile)
+        guard let data = encodeState(state) else { return false }
+        return writeAtomic(env, data, to: env.stateFile)
     }
     // MARK: Restore queue
-    static func encodeQueue(_ queue: RestoreQueue) -> Data {
+    static func encodeQueue(_ queue: RestoreQueue) -> Data? {
+        guard queue.started.isFinite, queue.lastTick.isFinite,
+              queue.pending.allSatisfy({ $0.due.isFinite }) else { return nil }
         let pending: [[String: Any]] = queue.pending.map { job in
             [
                 "id": job.id,
@@ -199,7 +202,7 @@ enum JobStore {
             "hermes_gateway_pending": queue.gatewayPending,
             "pending": pending,
         ]
-        return (try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])) ?? Data()
+        return try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
     }
     /// Strict: every pending entry must be an object with a non-empty id, otherwise the whole
     /// queue is treated as corrupt (nil) so the worker moves it aside instead of dropping jobs.
@@ -241,7 +244,8 @@ enum JobStore {
     }
     @discardableResult
     static func saveQueue(_ env: HermesEnv, _ queue: RestoreQueue) -> Bool {
-        writeAtomic(env, encodeQueue(queue), to: env.queueFile)
+        guard let data = encodeQueue(queue) else { return false }
+        return writeAtomic(env, data, to: env.queueFile)
     }
     static func deleteFile(_ url: URL) {
         let existed = FileManager.default.fileExists(atPath: url.path)

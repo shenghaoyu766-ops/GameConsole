@@ -190,6 +190,24 @@ final class WorkerGuardTests: GameConsoleTestCase {
         XCTAssertFalse(fixture.queueLogText.contains("worker start"))
     }
 
+    func testRestoreWorkerDoesNotHoldOpLockAcrossColimaStart() throws {
+        let fixture = try makeFixture(colima: true, colimaRunning: false)
+        setTestEnv("FAKE_COLIMA_START_DELAY", "1")
+        defer { setTestEnv("FAKE_COLIMA_START_DELAY", nil) }
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(started: now, lastTick: now, colimaPending: true, pending: []))
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = fixture.engine.runRestoreWorker()
+            done.signal()
+        }
+        XCTAssertTrue(fixture.waitUntil(timeout: 3) { fixture.colimaLogText.contains("start") })
+        let opLock = try XCTUnwrap(FileLock(path: fixture.env.opLockFile))
+        XCTAssertTrue(opLock.lockNonBlocking(), "colima start must run outside the operation lock")
+        opLock.release()
+        XCTAssertEqual(done.wait(timeout: .now() + 5), .success)
+    }
+
     // MARK: l) guard
 
     func testGuardPausesNewlyAddedJobAndAppendsState() throws {
@@ -257,6 +275,27 @@ final class WorkerGuardTests: GameConsoleTestCase {
     func testGuardExitsWhenNoStateExists() throws {
         let fixture = try makeFixture(colima: false)
         XCTAssertTrue(fixture.engine.guardSyncOnce())
+    }
+
+    func testGuardMissingStateWaitsForOpLockBeforeRollingBack() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha", enabled: false, state: "paused")])
+        let engine = fixture.engine
+        engine.guardPendingJobs = [PausedJob(id: "a", name: "Alpha")]
+        let lock = try XCTUnwrap(FileLock(path: fixture.env.opLockFile))
+        XCTAssertTrue(lock.lockExclusive(timeout: 1))
+        let done = DispatchSemaphore(value: 0)
+        let result = LockedArray<Bool>(repeating: false, count: 1)
+        DispatchQueue.global().async {
+            result.set(0, engine.guardSyncOnce())
+            done.signal()
+        }
+        Thread.sleep(forTimeInterval: 0.15)
+        XCTAssertFalse(fixture.calls.contains("cron resume a"), "rollback must wait for the operation lock")
+        lock.release()
+        XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+        XCTAssertTrue(result.values[0])
+        XCTAssertTrue(fixture.calls.contains("cron resume a"))
     }
 
     func testGuardWaitsForOpLockAndDoesNotPauseDuringOff() throws {
