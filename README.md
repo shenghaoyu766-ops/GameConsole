@@ -466,8 +466,8 @@ one-off SwiftUI teardown burst; idle steady state is the number above.
 
 ```bash
 cd GameConsole
-swift test                          # 107 XCTest cases (incl. stress + perf budgets)
-python3 scripts/sandbox_e2e.py      # 13 isolated CLI scenarios (temp HERMES_HOME + fake tools)
+swift test                          # 115 XCTest cases (incl. stress + perf budgets)
+python3 scripts/sandbox_e2e.py      # 14 isolated CLI scenarios (temp HERMES_HOME + fake tools)
 python3 scripts/stress_e2e.py       # 5 extra hostile-env CLI scenarios (unicode/space/read-only/...)
 ./build.sh                          # release build + app bundle + ad-hoc codesign
 python3 scripts/measure_energy.py <pid> 300
