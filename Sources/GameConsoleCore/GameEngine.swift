@@ -126,7 +126,10 @@ public final class GameEngine {
                     queueUnreadable = true
                 }
             }
-            if !dryRun && queueExists { stopWorker(waitUpTo: 1.5) }
+            if !dryRun && queueExists && !stopWorker(waitUpTo: 1.5) {
+                log("warn  restore worker did not stop; state and queue left untouched")
+                return finish(false)
+            }
             if queueUnreadable && !dryRun {
                 moveToBad(env.queueFile)
                 log("warn  unreadable restore queue moved to \(env.queueBadFile.path)")
@@ -285,6 +288,11 @@ public final class GameEngine {
                         log("warn  Hermes gateway is not managed by launchd")
                     case .failed(let why):
                         log("warn  could not suspend Hermes gateway: \(why)")
+                        if HermesGateway.isLoaded(env) {
+                            gatewaySuspended = adoptedGatewayPending
+                            marked.gatewaySuspended = adoptedGatewayPending
+                            _ = JobStore.saveState(env, marked)
+                        }
                     }
                 }
                 // Launcher-managed Hermes processes are handled above; killing them through
@@ -453,7 +461,10 @@ public final class GameEngine {
                     log("warn  colima missing; was it uninstalled?")
                 }
             }
-            stopWorker(waitUpTo: 1.5)
+            guard stopWorker(waitUpTo: 1.5) else {
+                log("warn  restore worker did not stop; state and queue left untouched")
+                return finish(false)
+            }
             var gatewayPending = false
             if state.gatewaySuspended {
                 switch HermesGateway.resume(env) {
@@ -484,7 +495,7 @@ public final class GameEngine {
                                  due: start + Double(base * (index + 1)), attempts: 0)
                     }
                     let queue = RestoreQueue(version: 2, started: start, lastTick: start,
-                                             colimaPending: false, pending: pending,
+                                             colimaPending: colimaPending, pending: pending,
                                              gatewayPending: gatewayPending)
                     if JobStore.saveQueue(env, queue) {
                         JobStore.deleteFile(env.stateFile)
@@ -599,7 +610,10 @@ public final class GameEngine {
         } else {
             jobs = []
         }
-        stopWorker(waitUpTo: 1.5)
+        guard stopWorker(waitUpTo: 1.5) else {
+            log("warn  restore worker did not stop; queue left untouched")
+            return finish(false)
+        }
         var gatewayStillPending = false
         if queue.gatewayPending {
             switch HermesGateway.resume(env) {
@@ -941,21 +955,22 @@ public final class GameEngine {
     /// Kill a running restore worker (its whole process group, so orphaned hermes/colima children
     /// die too) and wait for its lock. Retries briefly if the worker holds the lock before its
     /// PID has been written, and never signals a process that is not our worker.
-    func stopWorker(waitUpTo: TimeInterval = 1.5) {
-        if workerLockIsFree() { return }
+    @discardableResult
+    func stopWorker(waitUpTo: TimeInterval = 1.5) -> Bool {
+        if workerLockIsFree() { return true }
         let pidDeadline = Date().addingTimeInterval(min(0.4, waitUpTo))
         var pid: Int32?
         while Date() < pidDeadline {
-            if workerLockIsFree() { return }
+            if workerLockIsFree() { return true }
             if let p = validRolePID(env.workerLockFile, role: "--restore-worker") { pid = p; break }
             Thread.sleep(forTimeInterval: 0.02)
         }
-        guard let target = pid ?? validRolePID(env.workerLockFile, role: "--restore-worker") else { return }
+        guard let target = pid ?? validRolePID(env.workerLockFile, role: "--restore-worker") else { return workerLockIsFree() }
         kill(-target, SIGTERM)
         kill(target, SIGTERM)
         let deadline = Date().addingTimeInterval(waitUpTo)
         while Date() < deadline {
-            if workerLockIsFree() { return }
+            if workerLockIsFree() { return true }
             Thread.sleep(forTimeInterval: 0.05)
         }
         if let live = validRolePID(env.workerLockFile, role: "--restore-worker") {
@@ -968,8 +983,9 @@ public final class GameEngine {
         }
         let hardDeadline = Date().addingTimeInterval(0.5)
         while Date() < hardDeadline {
-            if workerLockIsFree() { return }
+            if workerLockIsFree() { return true }
             Thread.sleep(forTimeInterval: 0.05)
         }
+        return workerLockIsFree()
     }
 }

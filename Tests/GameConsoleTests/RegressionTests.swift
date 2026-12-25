@@ -48,6 +48,60 @@ final class RegressionTests: GameConsoleTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.env.queueFile.path))
     }
 
+    func testOffNowKeepsColimaPendingWhenJobResumeAlsoFails() throws {
+        let fixture = try makeFixture(colima: true, colimaRunning: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha", enabled: false, state: "paused")])
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(
+            on: true, since: "now", pausedJobs: [PausedJob(id: "a", name: "Alpha")],
+            colimaStopped: true
+        )))
+        try FileManager.default.removeItem(atPath: try XCTUnwrap(fixture.colimaPath))
+        setTestEnv("HOSTILE_FAIL_ID", "a")
+        defer { setTestEnv("HOSTILE_FAIL_ID", nil) }
+
+        let result = fixture.engine.turnOff(now: true)
+        XCTAssertTrue(result.ok, result.output)
+        let queue = try XCTUnwrap(JobStore.loadQueue(fixture.env))
+        XCTAssertTrue(queue.colimaPending, "a failed colima spawn must remain in the retry queue")
+        XCTAssertEqual(queue.pending.map(\.id), ["a"])
+    }
+
+    func testTurnOffAbortsWhenRestoreWorkerCannotBeConfirmedStopped() throws {
+        let fixture = try makeFixture(colima: false)
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(on: true, since: "now")))
+        let held = try XCTUnwrap(FileLock(path: fixture.env.workerLockFile))
+        XCTAssertTrue(held.lockNonBlocking())
+        defer { held.release() }
+
+        let result = fixture.engine.turnOff(now: true)
+        XCTAssertFalse(result.ok, result.output)
+        XCTAssertTrue(result.output.contains("restore worker did not stop"), result.output)
+        XCTAssertNotNil(JobStore.loadState(fixture.env), "state must remain when worker stop is uncertain")
+    }
+
+    func testTurnOnAndFlushAbortWhenRestoreWorkerCannotBeConfirmedStopped() throws {
+        let first = try makeFixture(colima: false)
+        let stamp = Date().timeIntervalSince1970
+        first.writeQueue(RestoreQueue(started: stamp, lastTick: stamp, colimaPending: false, pending: []))
+        let firstLock = try XCTUnwrap(FileLock(path: first.env.workerLockFile))
+        XCTAssertTrue(firstLock.lockNonBlocking())
+        let on = first.engine.turnOn()
+        firstLock.release()
+        XCTAssertFalse(on.ok, on.output)
+        XCTAssertTrue(on.output.contains("restore worker did not stop"), on.output)
+        XCTAssertNotNil(JobStore.loadQueue(first.env))
+
+        let second = try makeFixture(colima: false)
+        second.writeQueue(RestoreQueue(started: stamp, lastTick: stamp, colimaPending: false, pending: []))
+        let secondLock = try XCTUnwrap(FileLock(path: second.env.workerLockFile))
+        XCTAssertTrue(secondLock.lockNonBlocking())
+        let flush = second.engine.resumeQueueNow()
+        secondLock.release()
+        XCTAssertFalse(flush.ok, flush.output)
+        XCTAssertTrue(flush.output.contains("restore worker did not stop"), flush.output)
+        XCTAssertNotNil(JobStore.loadQueue(second.env))
+    }
+
     func testTurnOffAbortsWhenJobsUnreadable() throws {
         let fixture = try makeFixture(colima: false)
         try fixture.writeJobs([jobFixture("a", "Alpha")])

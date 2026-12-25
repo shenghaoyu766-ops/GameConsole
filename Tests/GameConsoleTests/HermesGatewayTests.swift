@@ -104,9 +104,10 @@ final class HermesGatewayTests: GameConsoleTestCase {
     func testStateAndQueueGatewayFlagsRoundTripAndLegacyDefaults() throws {
         let state = GameState(on: true, since: "2026-12-21T17:00:00+08:00",
                               pausedJobs: [], colimaStopped: false, gatewaySuspended: true)
-        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: JobStore.encodeState(state)) as? [String: Any])
+        let stateData = try XCTUnwrap(JobStore.encodeState(state))
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: stateData) as? [String: Any])
         XCTAssertEqual(obj["hermes_gateway_suspended"] as? Bool, true)
-        let decoded = try XCTUnwrap(JobStore.decodeState(JobStore.encodeState(state)))
+        let decoded = try XCTUnwrap(JobStore.decodeState(stateData))
         XCTAssertTrue(decoded.gatewaySuspended)
 
         let legacyState = #"{"version":2,"on":true,"since":"x","paused_jobs":[],"colima_stopped":false}"#
@@ -116,9 +117,10 @@ final class HermesGatewayTests: GameConsoleTestCase {
         let now = Date().timeIntervalSince1970
         let queue = RestoreQueue(version: 2, started: now, lastTick: now,
                                  colimaPending: false, pending: [], gatewayPending: true)
-        let qobj = try XCTUnwrap(JSONSerialization.jsonObject(with: JobStore.encodeQueue(queue)) as? [String: Any])
+        let queueData = try XCTUnwrap(JobStore.encodeQueue(queue))
+        let qobj = try XCTUnwrap(JSONSerialization.jsonObject(with: queueData) as? [String: Any])
         XCTAssertEqual(qobj["hermes_gateway_pending"] as? Bool, true)
-        XCTAssertTrue(try XCTUnwrap(JobStore.decodeQueue(JobStore.encodeQueue(queue))).gatewayPending)
+        XCTAssertTrue(try XCTUnwrap(JobStore.decodeQueue(queueData)).gatewayPending)
 
         let legacyQueue = #"{"version":2,"started":1,"last_tick":1,"colima_pending":false,"pending":[]}"#
         let legacyQ = try XCTUnwrap(JobStore.decodeQueue(Data(legacyQueue.utf8)))
@@ -170,6 +172,22 @@ final class HermesGatewayTests: GameConsoleTestCase {
         XCTAssertTrue(afterOff.contains("bootstrap gui/\(getuid()) \(stubs.plist.path)"), afterOff)
         XCTAssertNil(JobStore.loadState(fixture.env))
         XCTAssertNil(JobStore.loadQueue(fixture.env))
+    }
+
+    func testFailedBootoutStillLoadedRollsBackPersistedGatewayFlag() throws {
+        let fixture = try makeFixture(colima: false)
+        defer { clearStubEnv() }
+        let stubs = try makeStubs(fixture, loaded: true)
+        try writeEmptyCatalog(fixture)
+        saveSettings(fixture, quitAgents: true)
+        try Data().write(to: stubs.failBootout)
+
+        let result = fixture.engine.turnOn()
+        XCTAssertTrue(result.ok, result.output)
+        XCTAssertTrue(result.output.contains("could not suspend Hermes gateway"), result.output)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stubs.loaded.path))
+        let state = try XCTUnwrap(JobStore.loadState(fixture.env))
+        XCTAssertFalse(state.gatewaySuspended, "loaded gateway must not be recorded as suspended")
     }
 
     func testQuitAgentsDisabledLeavesGatewayRunning() throws {
@@ -263,7 +281,7 @@ final class HermesGatewayTests: GameConsoleTestCase {
         XCTAssertNil(JobStore.loadState(fixture.env))
     }
 
-    func testSuspendFailureIsRecordedAndOffClearsCleanly() throws {
+    func testSuspendFailureStillLoadedIsNotRecordedAndOffClearsCleanly() throws {
         let fixture = try makeFixture(colima: false)
         defer { clearStubEnv() }
         let stubs = try makeStubs(fixture, loaded: true)
@@ -275,12 +293,12 @@ final class HermesGatewayTests: GameConsoleTestCase {
         let on = engine.turnOn()
         XCTAssertTrue(on.ok, on.output)
         XCTAssertTrue(on.output.contains("could not suspend Hermes gateway"), on.output)
-        XCTAssertTrue(try XCTUnwrap(JobStore.loadState(fixture.env)).gatewaySuspended)
+        XCTAssertFalse(try XCTUnwrap(JobStore.loadState(fixture.env)).gatewaySuspended)
         XCTAssertTrue(FileManager.default.fileExists(atPath: stubs.loaded.path),
                       "failed bootout leaves the service loaded")
         let off = engine.turnOff(now: true)
         XCTAssertTrue(off.ok, off.output)
-        XCTAssertTrue(off.output.contains("skip  Hermes gateway already running"), off.output)
+        XCTAssertFalse(off.output.contains("resume Hermes gateway"), off.output)
         XCTAssertNil(JobStore.loadState(fixture.env))
         XCTAssertNil(JobStore.loadQueue(fixture.env))
     }
