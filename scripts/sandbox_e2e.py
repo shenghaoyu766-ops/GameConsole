@@ -12,7 +12,7 @@ Default binary:
     <repo>/build/GameConsole.app/Contents/MacOS/GameConsole
     <repo>/.build/release/GameConsole
 
-Python 3 stdlib only. Exits 0 only when all 13 scenarios pass.
+Python 3 stdlib only. Exits 0 only when all 14 scenarios pass.
 """
 
 import datetime

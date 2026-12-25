@@ -73,7 +73,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 button.image?.isTemplate = true
                 button.contentTintColor = nil
             }
-            button.setAccessibilityLabel(tint == .green ? "Game Console — 游戏模式" : "Game Console — 正常")
+            button.setAccessibilityLabel(tint == .green
+                ? model.loc("Game Console — 游戏模式", "Game Console — Game Mode")
+                : model.loc("Game Console — 正常", "Game Console — Normal"))
         }
     }
     // MARK: Popover

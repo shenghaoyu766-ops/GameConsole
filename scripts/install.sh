@@ -73,6 +73,6 @@ if [ "$INSTALL_LOGIN" -eq 1 ]; then
 </plist>
 EOF
     launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
-    launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || true
+    launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || echo "warning: launchctl bootstrap failed for $PLIST" >&2
     echo "login item: $PLIST"
 fi

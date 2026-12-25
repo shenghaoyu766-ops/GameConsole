@@ -70,10 +70,10 @@ struct DashboardView: View {
                 .background(Capsule().fill(Color.primary.opacity(0.055))).fixedSize()
             Spacer(minLength: 4)
             statusPill
-            HeaderIconButton(systemName: "arrow.clockwise", label: "立即刷新") {
+            HeaderIconButton(systemName: "arrow.clockwise", label: lang.pick("立即刷新", "Refresh now")) {
                 model.refreshAll()
             }
-            HeaderIconButton(systemName: "gearshape", label: "设置") {
+            HeaderIconButton(systemName: "gearshape", label: lang.pick("设置", "Settings")) {
                 model.openSettings()
             }
         }

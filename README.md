@@ -268,9 +268,9 @@ start attempt timed out after ~600 s (`RuntimeError: Failed to start the Hindsig
 
 - Header: icon tile, `Game Console v1.4.1`, status pill (游戏模式 / 正常), refresh button and
   settings gear (top-right).
-- Three gradient ring gauges (CPU / GPU / 内存) with rounded monospaced digits and 0.3 s ease.
+- Three gradient ring gauges (CPU / GPU / 内存) with rounded monospaced digits and 0.5 s spring.
 - Meta chips: GPU 内存, Swap, colima 运行中/已停/未安装, 恢复排队 n.
-- Primary action `进入游戏模式` (green) / `退出游戏模式` (blue); busy state shows the Chinese stage
+- Primary action `进入游戏模式` (green) / `退出游戏模式` (blue); busy state shows the localized stage
   label (`暂停定时任务…`, `停止 colima（约 20 秒）…`, …). `立即恢复全部` appears when a restore queue
   is pending. Gauges keep refreshing while an action runs.
 - 定时任务: every Hermes job with status dot (green enabled / orange paused by game mode / gray
