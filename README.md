@@ -266,7 +266,7 @@ start attempt timed out after ~600 s (`RuntimeError: Failed to start the Hindsig
 
 <h2 id="panel">🖥️ 面板 / Panel</h2>
 
-- Header: icon tile, `Game Console v1.4.1`, status pill (游戏模式 / 正常), refresh button and
+- Header: icon tile, `Game Console v1.4.2`, status pill (游戏模式 / 正常), refresh button and
   settings gear (top-right).
 - Three gradient ring gauges (CPU / GPU / 内存) with rounded monospaced digits and 0.5 s spring.
 - Meta chips: GPU 内存, Swap, colima 运行中/已停/未安装, 恢复排队 n.
@@ -466,7 +466,7 @@ one-off SwiftUI teardown burst; idle steady state is the number above.
 
 ```bash
 cd GameConsole
-swift test                          # 115 XCTest cases (incl. stress + perf budgets)
+swift test                          # 123 XCTest cases (incl. stress + perf budgets)
 python3 scripts/sandbox_e2e.py      # 14 isolated CLI scenarios (temp HERMES_HOME + fake tools)
 python3 scripts/stress_e2e.py       # 5 extra hostile-env CLI scenarios (unicode/space/read-only/...)
 ./build.sh                          # release build + app bundle + ad-hoc codesign
@@ -650,8 +650,28 @@ all fixed (tests in `HelperTests.swift` / `RegressionTests.swift` / `WorkerGuard
 
 <h2 id="changelog">📝 版本记录 / Version log</h2>
 
-Release version is `CFBundleShortVersionString` (`1.4.1`); `CFBundleVersion` is a monotonic build
-number (currently `6`) that increments with every build.
+Release version is `CFBundleShortVersionString` (`1.4.2`); `CFBundleVersion` is a monotonic build
+number (currently `7`) that increments with every build.
+
+### 1.4.2 — 2026-12-25
+
+- Review follow-up fixes (independent review of the v1.4.1 tree):
+  - `off --now` now passes the real `colimaPending` into the retry queue when job resumes also
+    fail, so a failed colima start is no longer dropped.
+  - If `launchctl bootout` fails while the gateway is still loaded, `hermes_gateway_suspended` is
+    rolled back to its previous value (the write-before-bootout crash-safety ordering stays).
+  - The guard rollback path for a missing state file takes the operation lock before resuming;
+    `stopWorker` now reports whether the worker was confirmed stopped, and `on`/`off`/queue flush
+    abort with state and queue untouched when it cannot be.
+  - The restore worker holds the operation lock only for its short file critical sections, never
+    across colima/gateway/Hermes work.
+  - `JobStore` no longer writes an empty state/queue file when JSON encoding fails, and `writePID`
+    retries partial writes.
+- Docs & localisation: README test counts and gauge-animation wording corrected; English UI no
+  longer shows Chinese tooltips/accessibility labels in the header buttons and menu-bar icon;
+  `install.sh --login` warns on stderr when `launchctl bootstrap` fails.
+- Verified: 123 unit tests (8 new), 14/14 sandbox e2e, 5/5 stress e2e, release build 0 warnings.
+  Production Swift 5,521 lines.
 
 ### 1.4.1 — 2026-12-21
 
