@@ -15,12 +15,14 @@ Default binary:
 Python 3 stdlib only. Exits 0 only when all 14 scenarios pass.
 """
 
+import ctypes
 import datetime
 import json
 import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -748,32 +750,170 @@ class Runner(object):
 # Scenarios
 # ---------------------------------------------------------------------------
 
-def _host_model_pids():
-    """(pid, args) of real local-model processes on this host: llama-server or Splash engine."""
-    rows = []
+# ---------------------------------------------------------------------------
+# Host local-model preflight (libproc/sysctl, mirrors ProcessTable.swift)
+# ---------------------------------------------------------------------------
+
+_PROC_ALL_PIDS = 1
+_CTL_KERN = 1
+_KERN_PROCARGS2 = 49
+_libsystem = None
+
+
+def _libsystem_handle():
+    global _libsystem
+    if _libsystem is None:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        lib.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_listpids.restype = ctypes.c_int
+        lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        lib.proc_pidpath.restype = ctypes.c_int
+        lib.sysctl.argtypes = [
+            ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        lib.sysctl.restype = ctypes.c_int
+        _libsystem = lib
+    return _libsystem
+
+
+def _all_host_pids():
+    """Every pid on this host via libproc.proc_listpids; raises OSError on failure."""
+    lib = _libsystem_handle()
+    size = lib.proc_listpids(_PROC_ALL_PIDS, 0, None, 0)
+    if size <= 0:
+        raise OSError("proc_listpids size query returned %d (errno=%d)" % (size, ctypes.get_errno()))
+    capacity = size // ctypes.sizeof(ctypes.c_int) + 128
+    buf = (ctypes.c_int * capacity)()
+    got = lib.proc_listpids(_PROC_ALL_PIDS, 0, buf, ctypes.sizeof(buf))
+    if got <= 0:
+        raise OSError("proc_listpids returned %d (errno=%d)" % (got, ctypes.get_errno()))
+    count = got // ctypes.sizeof(ctypes.c_int)
+    return [buf[i] for i in range(count) if buf[i] > 0]
+
+
+def _proc_pidpath(pid):
+    """Real executable path of pid ("" when unavailable)."""
+    lib = _libsystem_handle()
+    buf = ctypes.create_string_buffer(4096)
+    n = lib.proc_pidpath(pid, buf, 4096)
+    if n <= 0:
+        return ""
+    return buf.value.decode("utf-8", "replace")
+
+
+def _parse_proc_args(data):
+    """Parse a KERN_PROCARGS2 buffer the same way ProcessTable.parseProcArgs does."""
+    if len(data) < 4:
+        return []
+    (argc,) = struct.unpack("<i", data[:4])
+    if argc <= 0 or argc >= 4096:
+        return []
+    idx = 4
+    while idx < len(data) and data[idx] != 0:
+        idx += 1
+    while idx < len(data) and data[idx] == 0:
+        idx += 1
+    args = []
+    while len(args) < argc and idx < len(data):
+        end = data.find(b"\0", idx)
+        if end < 0:
+            end = len(data)
+        args.append(data[idx:end].decode("utf-8", "replace"))
+        idx = end + 1
+    return args
+
+
+def _proc_args(pid):
+    """Full argv of pid via sysctl(KERN_PROCARGS2); [] when unreadable (other users)."""
+    lib = _libsystem_handle()
+    mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, pid)
+    size = ctypes.c_size_t(0)
+    if lib.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value <= 4:
+        return []
+    buf = ctypes.create_string_buffer(size.value)
+    out_size = ctypes.c_size_t(size.value)
+    if lib.sysctl(mib, 3, buf, ctypes.byref(out_size), None, 0) != 0:
+        return []
+    return _parse_proc_args(buf.raw[:out_size.value])
+
+
+def _is_splash_server_args(args):
+    """ProcessTable.isSplashServer: `-m server.server` plus `--binary` and `--serve-record`."""
     try:
-        out = subprocess.run(
-            ["ps", "-axo", "pid=,args="], capture_output=True, text=True, timeout=8
-        ).stdout
-    except Exception:
-        return rows
-    for line in out.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) != 2:
+        i = args.index("server.server")
+    except ValueError:
+        return False
+    return i > 0 and args[i - 1] == "-m" and "--binary" in args and "--serve-record" in args
+
+
+def _host_model_pids():
+    """(pid, argv) of real local-model processes on this host.
+
+    Mirrors Sources/GameConsoleCore/ProcessTable.swift:
+      * llama-server: real executable path basename is `llama-server`
+      * Splash engine: basename `splash` with `serve-native` in argv
+      * Splash server: python* basename with `-m server.server --binary ... --serve-record ...`
+
+    Reads real paths with libproc (proc_listpids/proc_pidpath) and argv with
+    sysctl(KERN_PROCARGS2), so paths containing spaces and full argv are exact instead of
+    `ps ... split()` text. Enumeration failure aborts (SystemExit 2), never returns [].
+    """
+    try:
+        pids = _all_host_pids()
+    except Exception as exc:
+        sys.stderr.write("ERROR: cannot enumerate host processes via libproc: %r\n" % (exc,))
+        raise SystemExit(2)
+    rows = []
+    for pid in pids:
+        if pid <= 1 or pid == os.getpid():
             continue
-        pid, args = parts
-        toks = args.split()
-        if not toks:
+        path = _proc_pidpath(pid)
+        if not path:
             continue
-        exe = os.path.basename(toks[0])
-        if exe == "llama-server" or (exe == "splash" and "serve-native" in toks[1:3]):
-            rows.append((pid, args[:120]))
+        exe = os.path.basename(path)
+        if exe == "llama-server":
+            args = _proc_args(pid)
+            rows.append((pid, (" ".join(args) if args else path)[:160]))
+        elif exe == "splash":
+            args = _proc_args(pid)
+            if "serve-native" in args:
+                rows.append((pid, " ".join(args)[:160]))
+        elif exe.lower().startswith("python"):
+            args = _proc_args(pid)
+            if _is_splash_server_args(args):
+                rows.append((pid, " ".join(args)[:160]))
     return rows
 
 
 def _host_has_loaded_models():
     """True when the real host currently has any model engine (llama-server / Splash)."""
     return bool(_host_model_pids())
+
+
+def _require_no_host_models(chk, sb=None):
+    """Abort a scenario that is about to run `game-mode on` for real when host models exist.
+
+    Processes started by the sandbox itself (its fake llama-server / Splash engine and
+    server) belong to the scenario and are not host models, so they are ignored.
+    """
+    if os.environ.get("GAMECONSOLE_E2E_ALLOW_UNLOAD") == "1":
+        return
+    host_models = _host_model_pids()
+    if sb is not None:
+        own = set(getattr(proc, "pid", None) for proc in sb.procs)
+        markers = (sb.tmp, sb.real_tmp)
+        host_models = [
+            (pid, text)
+            for pid, text in host_models
+            if pid not in own and not any(marker in text for marker in markers)
+        ]
+    chk.require(
+        not host_models,
+        "no local model processes running on this host right before `game-mode on` "
+        "(set GAMECONSOLE_E2E_ALLOW_UNLOAD=1 deliberately to override)",
+        host_models[:5],
+    )
 
 
 def _state_changing_hermes_calls(sb):
@@ -915,6 +1055,7 @@ def scenario_2(chk, sb):
         pre.describe(),
     )
 
+    _require_no_host_models(chk, sb)
     res = run_cli(sb, ["on"], timeout=25)
     chk.require(res.rc == 0, "`game-mode on` exits 0", res.describe())
     chk.check(
@@ -1238,6 +1379,7 @@ def scenario_6(chk, binary):
     """off --now: fast immediate restore."""
     sb = Sandbox(binary, default_jobs(), colima_running=True, stagger=1)
     try:
+        _require_no_host_models(chk)
         res_on = run_cli(sb, ["on"], timeout=25)
         chk.require(res_on.rc == 0, "`on` exits 0", res_on.describe())
         chk.require(not sb.colima_running(), "fake colima stopped by `on`", read_text(sb.colima_log))
@@ -1290,6 +1432,7 @@ def scenario_7(chk, binary):
             sb.protect_file,
             {"protected_ids": ["j2"], "protected_names": ["model-refresh"]},
         )
+        _require_no_host_models(chk)
         res_on = run_cli(sb, ["on"], timeout=25)
         chk.require(res_on.rc == 0, "`on` exits 0 with protect list", res_on.describe())
 
@@ -1354,6 +1497,7 @@ def scenario_8(chk, binary):
     ]
     sb = Sandbox(binary, jobs, colima_running=False, stagger=1)
     try:
+        _require_no_host_models(chk)
         res_on = run_cli(sb, ["on"], timeout=25)
         chk.require(res_on.rc == 0, "`on` exits 0", res_on.describe())
         chk.require(
