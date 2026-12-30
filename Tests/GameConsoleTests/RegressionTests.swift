@@ -533,4 +533,74 @@ final class RegressionTests: GameConsoleTestCase {
         XCTAssertFalse(fixture.readText(hookLog).contains("pause"))
         XCTAssertNil(JobStore.loadState(fixture.env))
     }
+
+    // MARK: - P2 (v1.4.3) regression tests
+
+    // Item 1: no side effects may run before the restore worker is confirmed stopped.
+    func testTurnOnHasNoSideEffectsWhenWorkerLockBusyWithStaleStateAndBadQueue() throws {
+        let fixture = try makeFixture(colima: true, colimaRunning: true)
+        try fixture.writeJobs([jobFixture("a", "Alpha")])
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(on: false, since: "stale")))
+        try Data("not-json{{{".utf8).write(to: fixture.env.queueFile)
+        let held = try XCTUnwrap(FileLock(path: fixture.env.workerLockFile))
+        XCTAssertTrue(held.lockNonBlocking())
+        defer {
+            held.release()
+            setTestEnv("HOSTILE_FAIL_PAUSE_ID", nil)
+        }
+
+        let result = fixture.engine.turnOn()
+        XCTAssertFalse(result.ok, result.output)
+        XCTAssertTrue(result.output.contains("restore worker did not stop"), result.output)
+        let state = try XCTUnwrap(JobStore.loadState(fixture.env), "on:false state must not be deleted")
+        XCTAssertFalse(state.on)
+        XCTAssertEqual(fixture.readText(fixture.env.queueFile), "not-json{{{",
+                       "corrupt queue must not be moved before the worker is confirmed stopped")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.env.queueBadFile.path))
+        XCTAssertFalse(fixture.colimaLogText.contains("stop"), "colima must not be touched")
+        XCTAssertFalse(fixture.colimaLogText.contains("start"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.colimaRunningFile.path))
+        XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, true, "no job may be paused")
+    }
+
+    func testFlushDoesNotMoveBadQueueWhenWorkerLockBusy() throws {
+        let fixture = try makeFixture(colima: false)
+        try Data("garbage".utf8).write(to: fixture.env.queueFile)
+        let held = try XCTUnwrap(FileLock(path: fixture.env.workerLockFile))
+        XCTAssertTrue(held.lockNonBlocking())
+        defer { held.release() }
+
+        let result = fixture.engine.resumeQueueNow()
+        XCTAssertFalse(result.ok, result.output)
+        XCTAssertTrue(result.output.contains("restore worker did not stop"), result.output)
+        XCTAssertEqual(fixture.readText(fixture.env.queueFile), "garbage")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.env.queueBadFile.path))
+    }
+
+    // Item 2: flush must re-read jobs after stopping the worker so a job the worker just
+    // enabled is not resumed a second time from the stale snapshot.
+    func testFlushReReadsJobsAfterStopAndDoesNotResumeJobEnabledMeanwhile() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha", enabled: false, state: "paused")])
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(
+            version: 2, started: now, lastTick: now, colimaPending: false,
+            pending: [QueueJob(id: "a", name: "Alpha", order: 0, due: now - 5, attempts: 0)]
+        ))
+        GameEngine.testBeforeStopWorker = {
+            // Simulate an in-flight worker that resumed A (one resume call) and enabled it
+            // between the flush's pre-read and the worker stop.
+            try? fixture.setJobEnabled(id: "a", enabled: true, state: "scheduled")
+            let existing = (try? String(contentsOf: fixture.callsLog, encoding: .utf8)) ?? ""
+            try? (existing + "cron resume a\n").write(to: fixture.callsLog, atomically: true, encoding: .utf8)
+        }
+        defer { GameEngine.testBeforeStopWorker = nil }
+
+        let result = fixture.engine.resumeQueueNow()
+        XCTAssertTrue(result.ok, result.output)
+        let resumeCount = fixture.calls.components(separatedBy: "cron resume a").count - 1
+        XCTAssertEqual(resumeCount, 1, "A must be resumed exactly once: \(fixture.calls)")
+        XCTAssertTrue(result.output.contains("skip  Alpha (already active)"), result.output)
+        XCTAssertNil(JobStore.loadQueue(fixture.env))
+    }
 }

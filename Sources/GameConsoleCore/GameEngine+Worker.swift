@@ -219,6 +219,107 @@ extension GameEngine {
         defer { signalSources.forEach { $0.cancel() } }
         let fm = FileManager.default
         JobStore.queueLog(env, "worker start")
+        // In-memory delta that has not reached disk yet (save failure). Kept across retries and
+        // flushed before exiting so a succeeded hook is never re-run by `on`/flush.
+        var pendingRemoved: Set<String> = []
+        var pendingUpdated: [String: QueueJob] = [:]
+        var pendingClearedColima = false
+        var pendingClearedGateway = false
+        var pendingSnapshotIDs: Set<String> = []
+        var pendingDeltaActive = false
+
+        func clearPendingDelta() {
+            pendingRemoved.removeAll()
+            pendingUpdated.removeAll()
+            pendingClearedColima = false
+            pendingClearedGateway = false
+            pendingSnapshotIDs.removeAll()
+            pendingDeltaActive = false
+        }
+        func applyPendingDelta(to q: inout RestoreQueue) {
+            guard pendingDeltaActive else { return }
+            if !pendingRemoved.isEmpty {
+                q.pending.removeAll { pendingRemoved.contains($0.id) }
+            }
+            if !pendingUpdated.isEmpty {
+                q.pending = q.pending.map { pendingUpdated[$0.id] ?? $0 }
+            }
+            if pendingClearedColima { q.colimaPending = false }
+            if pendingClearedGateway { q.gatewayPending = false }
+        }
+        func deltaSnapshot(_ base: RestoreQueue) -> RestoreQueue {
+            RestoreQueue(
+                version: 2, started: base.started, lastTick: base.lastTick,
+                colimaPending: pendingClearedColima,
+                pending: pendingSnapshotIDs.map { QueueJob(id: $0, name: "", order: 0, due: 0, attempts: 0) },
+                gatewayPending: pendingClearedGateway
+            )
+        }
+        /// Merge the in-memory delta into the queue on disk under the op lock. Nil = permanent
+        /// op lock error (caller exits non-zero keeping the queue).
+        func commitPendingDelta(_ base: RestoreQueue, bypassOpLock: Bool = false) -> WorkerCommit? {
+            let snapshot = deltaSnapshot(base)
+            if bypassOpLock {
+                // Exit flush during a stop handshake: turnOn/flush hold the op lock while they
+                // wait for our role lock, so waiting for it would deadlock. The merge+write is
+                // atomic and the parent only re-reads the queue after we release the role lock.
+                return commitWorkerTick(snapshot: snapshot, removed: pendingRemoved, updated: pendingUpdated,
+                                        clearedColima: pendingClearedColima, clearedGateway: pendingClearedGateway)
+            }
+            return withRestoreOpLock {
+                commitWorkerTick(snapshot: snapshot, removed: pendingRemoved, updated: pendingUpdated,
+                                 clearedColima: pendingClearedColima, clearedGateway: pendingClearedGateway)
+            }
+        }
+        func commitWithRetry(_ base: RestoreQueue, attempts: Int = 3) -> WorkerCommit? {
+            var last: WorkerCommit?
+            for attempt in 0..<max(1, attempts) {
+                guard let outcome = commitPendingDelta(base) else { return nil }
+                last = outcome
+                switch outcome {
+                case .saveFailed:
+                    if attempt + 1 < attempts { Thread.sleep(forTimeInterval: 0.05) }
+                default:
+                    return outcome
+                }
+            }
+            return last
+        }
+        func logTerminal(_ outcome: WorkerCommit) -> Int32? {
+            switch outcome {
+            case .stateOn:
+                JobStore.queueLog(env, "game mode re-enabled; dropping the restore queue")
+                return 0
+            case .stateOnQueueKept:
+                JobStore.queueLog(env, "game mode re-enabled; could not remove the restore queue")
+                return 0
+            case .queueMissing:
+                return 0
+            case .queueUnreadable:
+                JobStore.queueLog(env, "queue unreadable; moved to game-mode-restore.bad")
+                return 0
+            case .completed:
+                JobStore.queueLog(env, "queue complete")
+                return 0
+            default:
+                return nil
+            }
+        }
+        func flushPendingDeltaBeforeExit(_ base: RestoreQueue) {
+            guard pendingDeltaActive else { return }
+            let deadline = Date().addingTimeInterval(1.5)
+            while Date() < deadline {
+                guard let outcome = commitPendingDelta(base, bypassOpLock: true) else { return }
+                switch outcome {
+                case .saved, .completed, .stateOn, .stateOnQueueKept, .queueMissing, .queueUnreadable, .deleteFailed:
+                    clearPendingDelta()
+                    return
+                case .saveFailed:
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+            }
+            JobStore.queueLog(env, "could not save restore queue before exit")
+        }
         while true {
             if Self.workerStopRequested() { return 0 }
             // Only a readable state with on == true means game mode was re-enabled.
@@ -259,11 +360,11 @@ extension GameEngine {
                 }
                 queue = fresh
             }
+            // Apply any delta that is still in memory (a previous save failed) so this tick does
+            // not re-run a hook that already succeeded.
+            applyPendingDelta(to: &queue)
             let snapshotQueue = queue
-            var removedIDs: Set<String> = []
-            var updatedJobs: [String: QueueJob] = [:]
-            var clearedGateway = false
-            var clearedColima = false
+            pendingSnapshotIDs.formUnion(queue.pending.map { $0.id })
             let loopNow = Date().timeIntervalSince1970
             let gap = loopNow - queue.lastTick
             if gap > Self.sleepGapThreshold {
@@ -275,15 +376,18 @@ extension GameEngine {
                 switch HermesGateway.resume(env) {
                 case .resumed:
                     queue.gatewayPending = false
-                    clearedGateway = true
+                    pendingClearedGateway = true
+                    pendingDeltaActive = true
                     JobStore.queueLog(env, "resume Hermes gateway (launchd) ok")
                 case .alreadyRunning:
                     queue.gatewayPending = false
-                    clearedGateway = true
+                    pendingClearedGateway = true
+                    pendingDeltaActive = true
                     JobStore.queueLog(env, "skip  Hermes gateway (already running)")
                 case .notManaged:
                     queue.gatewayPending = false
-                    clearedGateway = true
+                    pendingClearedGateway = true
+                    pendingDeltaActive = true
                     JobStore.queueLog(env, "warn  Hermes gateway service not found; dropping gateway from queue")
                 case .failed:
                     JobStore.queueLog(env, "Hermes gateway: not up yet, retrying next tick")
@@ -297,14 +401,16 @@ extension GameEngine {
                     }
                     if ProcessRunner.colimaStatus(env) == 0 {
                         queue.colimaPending = false
-                        clearedColima = true
+                        pendingClearedColima = true
+                        pendingDeltaActive = true
                         JobStore.queueLog(env, "colima: up")
                     } else {
                         JobStore.queueLog(env, "colima: not up yet, retrying next tick")
                     }
                 } else {
                     queue.colimaPending = false
-                    clearedColima = true
+                    pendingClearedColima = true
+                    pendingDeltaActive = true
                     JobStore.queueLog(env, "warn  colima not installed; dropping colima from queue")
                 }
             }
@@ -312,63 +418,97 @@ extension GameEngine {
             // not a system sleep and must not re-stagger the queue or reset retry attempts.
             let jobs = JobStore.loadJobsChecked(env)
             let dueNow = Date().timeIntervalSince1970
-            let dueJobs = queue.pending.filter { $0.due <= dueNow }.sorted { $0.order < $1.order }
-            var remaining = queue.pending.filter { $0.due > dueNow }
-            for job in dueJobs {
+            var remaining: [QueueJob] = []
+            var jobsUnreadable = false
+            var interrupted = false
+            for job in queue.pending.sorted(by: { $0.order < $1.order }) {
+                if job.due > dueNow {
+                    remaining.append(job)
+                    continue
+                }
+                if Self.workerStopRequested() {
+                    remaining.append(job)
+                    interrupted = true
+                    break
+                }
                 let result: QueueJob?
                 if ProviderHook.isProviderJob(job.id) {
                     result = workerHandleDueJob(job, jobs: [], now: Date().timeIntervalSince1970)
                 } else if let jobs {
                     result = workerHandleDueJob(job, jobs: jobs, now: Date().timeIntervalSince1970)
                 } else {
-                    result = job
+                    jobsUnreadable = true
+                    result = job // cannot confirm: keep the job in the queue
                 }
+                if Self.workerStopRequested() {
+                    // Interrupted while handling this item: leave it unresolved in the queue.
+                    remaining.append(job)
+                    interrupted = true
+                    break
+                }
+                var changed = false
                 if let next = result {
                     remaining.append(next)
-                    if next != job { updatedJobs[next.id] = next }
+                    if next != job {
+                        pendingUpdated[next.id] = next
+                        pendingSnapshotIDs.insert(job.id)
+                        changed = true
+                    }
                 } else {
-                    removedIDs.insert(job.id)
+                    pendingRemoved.insert(job.id)
+                    pendingSnapshotIDs.insert(job.id)
+                    changed = true
+                }
+                if changed {
+                    pendingDeltaActive = true
+                    // Persist progress after every item so a stop or crash cannot make `on`
+                    // treat an already-resumed hook as still paused.
+                    guard let outcome = commitWithRetry(snapshotQueue, attempts: 3) else { return 1 }
+                    if let code = logTerminal(outcome) { return code }
+                    switch outcome {
+                    case .saved(let merged):
+                        clearPendingDelta()
+                        queue = merged
+                    case .saveFailed:
+                        JobStore.queueLog(env, "could not save restore queue; retrying")
+                    case .deleteFailed:
+                        JobStore.queueLog(env, "could not remove restore queue; retrying")
+                        interrupted = true
+                    default:
+                        break
+                    }
+                    if interrupted { break }
                 }
             }
-            if jobs == nil { JobStore.queueLog(env, "jobs.json unreadable; retrying") }
+            if jobsUnreadable { JobStore.queueLog(env, "jobs.json unreadable; retrying") }
             remaining.sort { $0.order < $1.order }
             queue.pending = remaining
             queue.lastTick = Date().timeIntervalSince1970
-            guard let commit = withRestoreOpLock({
-                commitWorkerTick(snapshot: snapshotQueue, removed: removedIDs, updated: updatedJobs,
-                                 clearedColima: clearedColima, clearedGateway: clearedGateway)
-            }) else { return 1 }
-            switch commit {
-            case .stateOn:
-                JobStore.queueLog(env, "game mode re-enabled; dropping the restore queue")
+            if Self.workerStopRequested() {
+                flushPendingDeltaBeforeExit(snapshotQueue)
                 return 0
-            case .stateOnQueueKept:
-                JobStore.queueLog(env, "game mode re-enabled; could not remove the restore queue")
-                return 0
-            case .queueMissing:
-                return 0
-            case .queueUnreadable:
-                JobStore.queueLog(env, "queue unreadable; moved to game-mode-restore.bad")
-                return 0
-            case .completed:
-                JobStore.queueLog(env, "queue complete")
-                return 0
-            case .deleteFailed(let merged):
-                JobStore.queueLog(env, "could not remove restore queue; retrying")
+            }
+            guard let outcome = commitWithRetry(snapshotQueue, attempts: 3) else { return 1 }
+            if let code = logTerminal(outcome) { return code }
+            switch outcome {
+            case .saved(let merged):
+                clearPendingDelta()
                 queue = merged
+            case .saveFailed:
+                JobStore.queueLog(env, "could not save restore queue; retrying")
+            case .deleteFailed:
+                JobStore.queueLog(env, "could not remove restore queue; retrying")
                 Thread.sleep(forTimeInterval: 0.2)
                 continue
-            case .saveFailed(let merged):
-                JobStore.queueLog(env, "could not save restore queue; retrying")
-                queue = merged
-            case .saved(let merged):
-                queue = merged
+            default:
+                break
             }
             let t = Date().timeIntervalSince1970
             var sleepTime = 15.0
             if let nextDue = queue.pending.map({ $0.due }).min() {
                 sleepTime = min(15.0, max(0.5, nextDue - t))
             }
+            if pendingDeltaActive { sleepTime = min(sleepTime, 0.2) }
             Self.workerSleep(sleepTime)
         }
     }

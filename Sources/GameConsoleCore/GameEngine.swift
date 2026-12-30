@@ -7,6 +7,9 @@ public final class GameEngine {
     /// Jobs paused by the guard that are not yet recorded in the state file (retried across
     /// lock contention / write failures instead of being dropped).
     var guardPendingJobs: [PausedJob] = []
+    /// Test-only hook invoked right before flush/turnOn stop the restore worker (lets tests
+    /// simulate in-flight worker progress between the pre-read and the stop).
+    static var testBeforeStopWorker: (() -> Void)?
     public init(env: HermesEnv = .current()) {
         self.env = env
         self.selfExecutable = Bundle.main.executablePath ?? CommandLine.arguments.first ?? "game-mode"
@@ -92,7 +95,8 @@ public final class GameEngine {
                 appendAction(lines)
                 return ActionResult(ok: ok, output: lines.joined(separator: "\n"))
             }
-            if fm.fileExists(atPath: env.stateFile.path) {
+            let stateExistsBefore = fm.fileExists(atPath: env.stateFile.path)
+            if stateExistsBefore {
                 if let existing = JobStore.loadState(env), existing.on {
                     var out = ["game mode is already on (state: \(env.stateFile.path)). run \"game-mode off\" first."]
                     if !guardRunning(), settings.pauseCron, fm.fileExists(atPath: env.jobsFile.path) {
@@ -108,9 +112,6 @@ public final class GameEngine {
                 if JobStore.loadState(env) == nil {
                     return ActionResult(ok: false, output: "error: state file is unreadable: \(env.stateFile.path). Run \"game-mode off\" to clear it.")
                 }
-                if !dryRun && !JobStore.deleteFile(env.stateFile) {
-                    return ActionResult(ok: false, output: "error: could not clear stale state file: \(env.stateFile.path); nothing changed.")
-                }
             }
             // Hermes is optional: without cron/jobs.json (or with cron disabled in settings) the
             // console still unloads local models and stops colima. Only a present-but-unreadable
@@ -120,64 +121,66 @@ public final class GameEngine {
             let availableHooks = settings.pauseCron
                 ? hookProviders.filter { AgentCatalog.isAvailable($0, env: env) }
                 : []
-            let jobs: [JobInfo]
-            let protect: ProtectList
-            if hasHermesJobs {
-                guard let loaded = JobStore.loadJobsChecked(env) else {
-                    return ActionResult(ok: false, output: "error: could not read \(env.jobsFile.path); nothing changed.")
-                }
-                jobs = loaded
-            } else {
-                jobs = []
-            }
-            // The protect list shields cron jobs AND custom hook providers: validate it whenever
-            // anything can be paused, even without a Hermes jobs.json.
-            if hasHermesJobs || !availableHooks.isEmpty {
-                guard let loadedProtect = JobStore.loadProtectChecked(env) else {
-                    return ActionResult(ok: false, output: "error: protect file is unreadable: \(env.protectFile.path); nothing changed.")
-                }
-                protect = loadedProtect
-            } else {
-                protect = ProtectList()
-            }
-            let protectedIds = Set(protect.protectedIds)
-            let protectedNames = Set(protect.protectedNames)
-            // Adopt a pending restore queue. The queue file is kept until the new state is
-            // durable, so a failed or interrupted turn-on can never orphan those jobs.
-            var adopted: [PausedJob] = []
-            var adoptedColimaPending = false
-            var adoptedGatewayPending = false
-            var queueUnreadable = false
-            let queueExists = fm.fileExists(atPath: env.queueFile.path)
-            if queueExists {
-                if let q = JobStore.loadQueue(env) {
-                    adopted = dedupePaused(q.pending.sorted { $0.order < $1.order }
-                        .map { PausedJob(id: $0.id, name: $0.name) })
-                    adoptedColimaPending = q.colimaPending
-                    adoptedGatewayPending = q.gatewayPending
+            func loadJobsAndProtect() -> (jobs: [JobInfo], protect: ProtectList, error: String?)? {
+                let loadedJobs: [JobInfo]
+                if hasHermesJobs {
+                    guard let loaded = JobStore.loadJobsChecked(env) else {
+                        return ( [], ProtectList(), "error: could not read \(env.jobsFile.path); nothing changed.")
+                    }
+                    loadedJobs = loaded
                 } else {
-                    queueUnreadable = true
+                    loadedJobs = []
                 }
+                // The protect list shields cron jobs AND custom hook providers: validate it
+                // whenever anything can be paused, even without a Hermes jobs.json.
+                let loadedProtect: ProtectList
+                if hasHermesJobs || !availableHooks.isEmpty {
+                    guard let lp = JobStore.loadProtectChecked(env) else {
+                        return ( [], ProtectList(), "error: protect file is unreadable: \(env.protectFile.path); nothing changed.")
+                    }
+                    loadedProtect = lp
+                } else {
+                    loadedProtect = ProtectList()
+                }
+                return (loadedJobs, loadedProtect, nil)
             }
-            if !dryRun && queueExists && !stopWorker(waitUpTo: 1.5) {
-                log("warn  restore worker did not stop; state and queue left untouched")
-                return finish(false)
+            // Read-only validation happens BEFORE stopping the worker or mutating anything.
+            let preResult = loadJobsAndProtect()
+            guard let preValidated = preResult, preValidated.error == nil else {
+                return ActionResult(ok: false, output: preResult?.error ?? "error: could not validate inputs")
             }
-            if queueUnreadable && !dryRun {
-                moveToBad(env.queueFile)
-                log("warn  unreadable restore queue moved to \(env.queueBadFile.path)")
-                queueUnreadable = false
+            var jobs = preValidated.jobs
+            var protect = preValidated.protect
+
+            // Read the restore queue (read-only) for planning/validation before any side effect.
+            func readAdoptedQueue() -> (exists: Bool, adopted: [PausedJob], colima: Bool, gateway: Bool, unreadable: Bool) {
+                let exists = fm.fileExists(atPath: env.queueFile.path)
+                guard exists else { return (false, [], false, false, false) }
+                if let q = JobStore.loadQueue(env) {
+                    let list = dedupePaused(q.pending.sorted { $0.order < $1.order }
+                        .map { PausedJob(id: $0.id, name: $0.name) })
+                    return (true, list, q.colimaPending, q.gatewayPending, false)
+                }
+                return (true, [], false, false, true)
             }
-            let adoptedIds = Set(adopted.map { $0.id })
-            let targets = jobs.filter { job in
-                job.enabled
-                    && !JobStore.isProtected(job, ids: protectedIds, names: protectedNames)
-                    && !adoptedIds.contains(job.id)
-            }
+            var queueInfo = readAdoptedQueue()
+            var adopted = queueInfo.adopted
+            var adoptedColimaPending = queueInfo.colima
+            var adoptedGatewayPending = queueInfo.gateway
+            var queueUnreadable = queueInfo.unreadable
+            var queueExists = queueInfo.exists
             let sampler = Sampler()
             let before = sampler.freeMemoryPercent()
             let beforeStr = before.map { "\($0)%" } ?? "unknown"
             if dryRun {
+                let dryProtectedIds = Set(protect.protectedIds)
+                let dryProtectedNames = Set(protect.protectedNames)
+                let dryAdoptedIds = Set(adopted.map { $0.id })
+                let dryTargets = jobs.filter { job in
+                    job.enabled
+                        && !JobStore.isProtected(job, ids: dryProtectedIds, names: dryProtectedNames)
+                        && !dryAdoptedIds.contains(job.id)
+                }
                 log("mode: game mode on (dry run)")
                 log("free memory before: \(beforeStr)")
                 if let warning = catalog.warning { log("warn  \(warning)") }
@@ -186,11 +189,11 @@ public final class GameEngine {
                 } else if !cronFileExists {
                     log("skip  Hermes cron not found (jobs.json absent)")
                 }
-                for job in targets { log("plan  pause \(job.name) (\(job.id))") }
+                for job in dryTargets { log("plan  pause \(job.name) (\(job.id))") }
                 if settings.pauseCron {
                     for p in availableHooks {
                         let id = ProviderHook.jobID(p.id)
-                        if !adoptedIds.contains(id) && !protectedIds.contains(id) && !protectedNames.contains(p.name) {
+                        if !dryAdoptedIds.contains(id) && !dryProtectedIds.contains(id) && !dryProtectedNames.contains(p.name) {
                             log("plan  pause \(p.name) (\(id))")
                         }
                     }
@@ -226,6 +229,59 @@ public final class GameEngine {
                 }
                 log("(dry run: nothing changed)")
                 return ActionResult(ok: true, output: lines.joined(separator: "\n"))
+            }
+            // Confirm the restore worker is gone BEFORE any side effect (stale state cleanup,
+            // bad queue move, job pause). Aborting here must leave everything untouched.
+            GameEngine.testBeforeStopWorker?()
+            if stateExistsBefore || queueExists {
+                guard stopWorker(waitUpTo: 1.5) else {
+                    log("warn  restore worker did not stop; state and queue left untouched")
+                    return finish(false)
+                }
+            }
+            func failAfterStop(_ message: String) -> ActionResult {
+                log(message)
+                rearmWorkerIfQueueExists(log: log)
+                return finish(false)
+            }
+            // Handshake: the worker may have committed progress (per-item hook resume, queue
+            // removal) while we were stopping it. Re-read state/jobs/queue before deciding what
+            // to pause and adopt so a resumed hook is never treated as still paused.
+            if fm.fileExists(atPath: env.stateFile.path) {
+                if let fresh = JobStore.loadState(env), fresh.on {
+                    return ActionResult(ok: true, output: "game mode is already on (state: \(env.stateFile.path)). run \"game-mode off\" first.")
+                }
+                if JobStore.loadState(env) == nil {
+                    return failAfterStop("error: state file is unreadable: \(env.stateFile.path). Run \"game-mode off\" to clear it.")
+                }
+                if !JobStore.deleteFile(env.stateFile) {
+                    return failAfterStop("error: could not clear stale state file: \(env.stateFile.path); nothing changed.")
+                }
+            }
+            let freshResult = loadJobsAndProtect()
+            guard let freshValidated = freshResult, freshValidated.error == nil else {
+                return failAfterStop(freshResult?.error ?? "error: could not validate inputs")
+            }
+            jobs = freshValidated.jobs
+            protect = freshValidated.protect
+            queueInfo = readAdoptedQueue()
+            queueExists = queueInfo.exists
+            adopted = queueInfo.adopted
+            adoptedColimaPending = queueInfo.colima
+            adoptedGatewayPending = queueInfo.gateway
+            queueUnreadable = queueInfo.unreadable
+            if queueUnreadable {
+                moveToBad(env.queueFile)
+                log("warn  unreadable restore queue moved to \(env.queueBadFile.path)")
+                queueUnreadable = false
+            }
+            let protectedIds = Set(protect.protectedIds)
+            let protectedNames = Set(protect.protectedNames)
+            let adoptedIds = Set(adopted.map { $0.id })
+            let targets = jobs.filter { job in
+                job.enabled
+                    && !JobStore.isProtected(job, ids: protectedIds, names: protectedNames)
+                    && !adoptedIds.contains(job.id)
             }
             log("== game mode on ==")
             log("free memory before: \(beforeStr)")
@@ -689,6 +745,17 @@ public final class GameEngine {
         if !fm.fileExists(atPath: env.queueFile.path) {
             return ActionResult(ok: true, output: "no restore queue")
         }
+        // Handshake BEFORE any side effect: stop the worker, then re-read the queue and jobs so
+        // a job the worker just resumed is not resumed a second time from a stale snapshot.
+        GameEngine.testBeforeStopWorker?()
+        guard stopWorker(waitUpTo: 1.5) else {
+            log("warn  restore worker did not stop; queue left untouched")
+            return finish(false)
+        }
+        guard fm.fileExists(atPath: env.queueFile.path) else {
+            log("restore queue cleared (0 resumed)")
+            return finish(true)
+        }
         guard let queue = JobStore.loadQueue(env) else {
             moveToBad(env.queueFile)
             let message = "restore queue unreadable; moved to \(env.queueBadFile.path)"
@@ -696,17 +763,18 @@ public final class GameEngine {
             return ActionResult(ok: true, output: message)
         }
         let jobs: [JobInfo]
-        if fm.fileExists(atPath: env.jobsFile.path) {
-            guard let loaded = JobStore.loadJobsChecked(env) else {
-                return ActionResult(ok: false, output: "error: could not read \(env.jobsFile.path); restore queue kept — try again.")
+        if queue.pending.contains(where: { !ProviderHook.isProviderJob($0.id) }) {
+            if fm.fileExists(atPath: env.jobsFile.path) {
+                guard let loaded = JobStore.loadJobsChecked(env) else {
+                    rearmWorkerIfQueueExists(log: log)
+                    return ActionResult(ok: false, output: "error: could not read \(env.jobsFile.path); restore queue kept — try again.")
+                }
+                jobs = loaded
+            } else {
+                jobs = []
             }
-            jobs = loaded
         } else {
             jobs = []
-        }
-        guard stopWorker(waitUpTo: 1.5) else {
-            log("warn  restore worker did not stop; queue left untouched")
-            return finish(false)
         }
         var gatewayStillPending = false
         if queue.gatewayPending {
@@ -722,8 +790,21 @@ public final class GameEngine {
                 log("warn  could not resume Hermes gateway: \(why); will retry")
             }
         }
+        // Verify job state once more immediately before actually resuming.
+        var verifiedJobs = jobs
+        if queue.pending.contains(where: { !ProviderHook.isProviderJob($0.id) }) {
+            if fm.fileExists(atPath: env.jobsFile.path) {
+                guard let fresh = JobStore.loadJobsChecked(env) else {
+                    rearmWorkerIfQueueExists(log: log)
+                    return ActionResult(ok: false, output: "error: could not read \(env.jobsFile.path); restore queue kept — try again.")
+                }
+                verifiedJobs = fresh
+            } else {
+                verifiedJobs = []
+            }
+        }
         var jobByID: [String: JobInfo] = [:]
-        for job in jobs where jobByID[job.id] == nil {
+        for job in verifiedJobs where jobByID[job.id] == nil {
             jobByID[job.id] = job
         }
         var toResume: [PausedJob] = []

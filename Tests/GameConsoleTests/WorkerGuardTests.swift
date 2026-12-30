@@ -585,7 +585,7 @@ final class WorkerGuardTests: GameConsoleTestCase {
                 const char *markerPath = getenv("GC_CHILD_MARKER");
                 FILE *f = fopen(readyPath, "w");
                 if (f) { fprintf(f, "%d %d\\n", getppid(), getpid()); fclose(f); }
-                usleep(500000);
+                usleep(1200000);
                 FILE *m = fopen(markerPath, "w");
                 if (m) { fputs("late", m); fclose(m); }
                 _exit(0);
@@ -614,10 +614,13 @@ final class WorkerGuardTests: GameConsoleTestCase {
         XCTAssertEqual(parts.count, 2, fixture.readText(ready))
         let childPID = parts[1]
         let engine = GameEngine(env: fixture.env, selfExecutable: exe)
-        XCTAssertTrue(engine.stopWorker(waitUpTo: 0.5),
+        let stopStarted = Date()
+        XCTAssertTrue(engine.stopWorker(waitUpTo: 0.3),
                       "stopWorker must kill the verified TERM-ignoring child before reporting success")
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(stopStarted), 0.25,
+                                    "stopWorker must wait for the child instead of returning when the lock clears")
         XCTAssertFalse(ProcessTable.isRunning(childPID), "child must be gone when stopWorker returns true")
-        Thread.sleep(forTimeInterval: 0.7)
+        Thread.sleep(forTimeInterval: 1.4)
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path),
                        "child must not be able to write a late result after stop")
     }
@@ -642,5 +645,94 @@ final class WorkerGuardTests: GameConsoleTestCase {
         XCTAssertEqual(done.wait(timeout: .now() + 3), .success)
         Thread.sleep(forTimeInterval: 1.1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "cancelled hook must not write a late result")
+    }
+
+    // Item 3: worker persists hook progress per item; aborted hook resume with a failed queue
+    // write must be flushed on stop and `on` must not treat the resumed hook as still paused.
+    func testWorkerPersistsHookProgressAndOnReReadsQueueAfterHandshake() throws {
+        let fixture = try makeFixture(colima: false)
+        _ = fixture.engine // ensure fixture settings (unloadModels=false) are written
+        let testBundle = Bundle(for: type(of: self)).bundleURL
+        let binary = testBundle.deletingLastPathComponent().appendingPathComponent("GameConsole").path
+        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: binary), "missing built CLI at \(binary)")
+
+        let alphaLog = fixture.root.appendingPathComponent("alpha.log")
+        let betaLog = fixture.root.appendingPathComponent("beta.log")
+        let betaMarker = fixture.root.appendingPathComponent("beta.resuming")
+        let alpha = fixture.root.appendingPathComponent("hook-alpha.sh")
+        let beta = fixture.root.appendingPathComponent("hook-beta.sh")
+        try """
+        #!/bin/sh
+        echo "$1" >> '\(alphaLog.path)'
+        if [ "$1" = resume ]; then chmod 555 "$HERMES_HOME/state"; fi
+        exit 0
+        """.write(to: alpha, atomically: true, encoding: .utf8)
+        try """
+        #!/bin/sh
+        echo "$1" >> '\(betaLog.path)'
+        if [ "$1" = resume ]; then
+          echo started > '\(betaMarker.path)'
+          exec sleep 30
+        fi
+        echo done >> '\(betaLog.path)'
+        exit 0
+        """.write(to: beta, atomically: true, encoding: .utf8)
+        for script in [alpha, beta] {
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        }
+        let catalog: [String: Any] = [
+            "version": 1,
+            "replace_builtin": true,
+            "providers": [
+                ["id": "alpha", "name": "Alpha Hook", "kind": "scheduler",
+                 "commands": [alpha.path], "pause": [alpha.path, "pause"], "resume": [alpha.path, "resume"]],
+                ["id": "beta", "name": "Beta Hook", "kind": "scheduler",
+                 "commands": [beta.path], "pause": [beta.path, "pause"], "resume": [beta.path, "resume"]],
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: catalog).write(to: fixture.env.agentCatalogFile)
+
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(
+            version: 2, started: now, lastTick: now, colimaPending: false,
+            pending: [
+                QueueJob(id: "provider:alpha", name: "Alpha Hook", order: 0, due: now - 10, attempts: 0),
+                QueueJob(id: "provider:beta", name: "Beta Hook", order: 1, due: now - 10, attempts: 0),
+            ]
+        ))
+        let engine = GameEngine(env: fixture.env, selfExecutable: binary)
+        let worker = Process()
+        worker.executableURL = URL(fileURLWithPath: binary)
+        worker.arguments = ["--restore-worker"]
+        var workerEnv = ProcessInfo.processInfo.environment
+        workerEnv["HERMES_HOME"] = fixture.home.path
+        workerEnv["GAMECONSOLE_STAGGER_SECONDS"] = "1"
+        worker.environment = workerEnv
+        try worker.run()
+        defer {
+            if worker.isRunning { kill(worker.processIdentifier, SIGKILL) }
+            worker.waitUntilExit()
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fixture.env.stateDir.path)
+        }
+        XCTAssertTrue(fixture.waitUntil(timeout: 8) {
+            FileManager.default.fileExists(atPath: betaMarker.path)
+        }, "worker must resume alpha then block on beta: \(fixture.queueLogText)")
+        XCTAssertEqual(fixture.readText(alphaLog).trimmingCharacters(in: .whitespacesAndNewlines), "resume")
+        // Restore write access so the worker's exit flush can persist the alpha removal.
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fixture.env.stateDir.path)
+
+        let on = engine.turnOn()
+        XCTAssertTrue(on.ok, on.output)
+        XCTAssertTrue(fixture.waitUntil(timeout: 3) {
+            fixture.readText(alphaLog).contains("pause")
+        }, "alpha must be paused again by on after the handshake: \(fixture.readText(alphaLog)) | \(on.output)")
+        let alphaLines = fixture.readText(alphaLog).split(separator: "\n").map(String.init)
+        XCTAssertEqual(alphaLines.filter { $0 == "resume" }.count, 1, "alpha resumed exactly once: \(alphaLines)")
+        XCTAssertEqual(alphaLines.filter { $0 == "pause" }.count, 1, "alpha must be paused by the new on: \(alphaLines)")
+        XCTAssertFalse(fixture.readText(betaLog).contains("done"), "blocked beta resume must be cancelled: \(fixture.readText(betaLog))")
+        let state = try XCTUnwrap(JobStore.loadState(fixture.env))
+        XCTAssertEqual(Set(state.pausedJobs.map { $0.id }), ["provider:alpha", "provider:beta"])
+        XCTAssertNil(JobStore.loadQueue(fixture.env))
+        XCTAssertTrue(fixture.waitUntil(timeout: 3) { !worker.isRunning })
     }
 }

@@ -178,6 +178,8 @@ enum JobStore {
     /// Test-only fault injection: when the closure returns true the write is reported as failed.
     /// Never set in production code.
     static var testFailSaveState: ((GameState) -> Bool)?
+    /// Test-only fault injection for queue writes.
+    static var testFailSaveQueue: ((RestoreQueue) -> Bool)?
     /// Test-only fault injection: when the closure returns true the delete is reported as failed.
     static var testFailDeleteFile: ((URL) -> Bool)?
 
@@ -251,6 +253,7 @@ enum JobStore {
     }
     @discardableResult
     static func saveQueue(_ env: HermesEnv, _ queue: RestoreQueue) -> Bool {
+        if let fail = testFailSaveQueue, fail(queue) { return false }
         guard let data = encodeQueue(queue) else { return false }
         return writeAtomic(env, data, to: env.queueFile)
     }
