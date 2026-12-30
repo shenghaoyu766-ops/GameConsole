@@ -274,6 +274,76 @@ final class TestFixture {
     }
 }
 
+/// Fake process table swapped into `ProcessTable.source` for identity/signal ordering tests.
+final class FakeProcessTable {
+    struct Proc {
+        var id: ProcessTable.ProcIdentity
+        var args: [String]
+        var ppid: Int32
+        var alive: Bool
+        var cpuNs: UInt64
+        var rssBytes: UInt64
+    }
+    private(set) var procs: [Int32: Proc] = [:]
+    private(set) var signals: [(pid: Int32, sig: Int32)] = []
+    private(set) var identityCalls: [Int32: Int] = [:]
+    /// Called before an identity is returned; a test can mutate `procs` after the Nth lookup.
+    var onIdentity: ((Int32, Int) -> Void)?
+    var onSignal: ((Int32, Int32) -> Void)?
+
+    func add(id: ProcessTable.ProcIdentity, args: [String], ppid: Int32 = 1,
+             alive: Bool = true, cpuNs: UInt64 = 0, rssBytes: UInt64 = 0) {
+        procs[id.pid] = Proc(id: id, args: args, ppid: ppid, alive: alive,
+                             cpuNs: cpuNs, rssBytes: rssBytes)
+    }
+    func mutate(_ pid: Int32, _ body: (inout Proc) -> Void) {
+        guard var proc = procs[pid] else { return }
+        body(&proc)
+        procs[pid] = proc
+    }
+    var source: ProcSource {
+        ProcSource(
+            allPIDs: { [weak self] in
+                guard let self else { return [] }
+                return self.procs.keys.sorted()
+            },
+            identity: { [weak self] pid in
+                guard let self else { return nil }
+                let count = (self.identityCalls[pid] ?? 0) + 1
+                self.identityCalls[pid] = count
+                self.onIdentity?(pid, count)
+                guard let proc = self.procs[pid], proc.alive else { return nil }
+                return proc.id
+            },
+            arguments: { [weak self] pid in self?.procs[pid]?.args ?? [] },
+            isRunning: { [weak self] pid in self?.procs[pid]?.alive ?? false },
+            parentPID: { [weak self] pid in self?.procs[pid]?.ppid ?? 0 },
+            processGroup: { [weak self] pid in self?.procs[pid]?.id.pid },
+            usage: { [weak self] pid in
+                guard let proc = self?.procs[pid] else { return nil }
+                return (proc.cpuNs, proc.rssBytes)
+            },
+            path: { [weak self] pid in self?.procs[pid]?.id.path ?? "" },
+            name: { [weak self] pid in
+                guard let path = self?.procs[pid]?.id.path else { return "" }
+                return ProcessTable.baseName(path)
+            },
+            signal: { [weak self] pid, sig in
+                guard let self else { return -1 }
+                self.signals.append((pid, sig))
+                self.onSignal?(pid, sig)
+                return 0
+            }
+        )
+    }
+    static func install(_ fake: FakeProcessTable) {
+        ProcessTable.source = fake.source
+    }
+    static func restore() {
+        ProcessTable.source = ProcessTable.realSource
+    }
+}
+
 func jobFixture(_ id: String, _ name: String, enabled: Bool = true,
                 state: String? = nil, pausedAt: String? = nil) -> [String: Any] {
     var dict: [String: Any] = ["id": id, "name": name, "enabled": enabled]

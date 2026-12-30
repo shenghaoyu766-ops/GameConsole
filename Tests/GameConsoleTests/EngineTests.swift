@@ -531,4 +531,156 @@ final class EngineTests: GameConsoleTestCase {
         let colimaStarted = fixture.waitUntil { FileManager.default.fileExists(atPath: fixture.colimaRunningFile.path) }
         XCTAssertTrue(colimaStarted)
     }
+
+    // MARK: P2-B item 2: identity-first scanning, fake snapshot races and per-signal re-check
+
+    func testLocalModelProcessesRejectsIdentityChangedBetweenScanAndBind() {
+        let fake = FakeProcessTable()
+        let pid: Int32 = 5101
+        let splashPath = "/tmp/gc-fake/splash"
+        fake.add(id: ProcessTable.ProcIdentity(pid: pid, path: splashPath, startSec: 100, startUsec: 2),
+                 args: [splashPath, "serve-native", "/m"])
+        FakeProcessTable.install(fake)
+        defer { FakeProcessTable.restore() }
+        // Path changes between scanning the identity and re-verifying it after argv classification.
+        fake.onIdentity = { pid, call in
+            guard call == 2 else { return }
+            fake.mutate(pid) { proc in
+                proc.id = ProcessTable.ProcIdentity(pid: proc.id.pid, path: "/tmp/gc-fake/other",
+                                                    startSec: proc.id.startSec,
+                                                    startUsec: proc.id.startUsec)
+            }
+        }
+        XCTAssertTrue(ProcessTable.localModelProcesses().isEmpty,
+                      "a process whose path changed after the scan must not bind to the old role")
+    }
+
+    func testLocalModelProcessesRejectsReusedPidWithNewStartTime() {
+        let fake = FakeProcessTable()
+        let pid: Int32 = 5102
+        let path = "/tmp/gc-fake/splash"
+        fake.add(id: ProcessTable.ProcIdentity(pid: pid, path: path, startSec: 100, startUsec: 1),
+                 args: [path, "serve-native", "/m"])
+        FakeProcessTable.install(fake)
+        defer { FakeProcessTable.restore() }
+        fake.onIdentity = { pid, call in
+            guard call == 2 else { return }
+            fake.mutate(pid) { proc in
+                proc.id = ProcessTable.ProcIdentity(pid: proc.id.pid, path: proc.id.path,
+                                                    startSec: 101, startUsec: 1)
+            }
+        }
+        XCTAssertTrue(ProcessTable.localModelProcesses().isEmpty,
+                      "the same path with a new start time is a new process (pid reuse)")
+        fake.onIdentity = nil
+        let stable = ProcessTable.localModelProcesses()
+        XCTAssertEqual(stable.map { $0.id.pid }, [pid])
+        XCTAssertEqual(stable.first?.role, .splashEngine)
+    }
+
+    func testUnloadSendsKillOnlyWhenSameIdentitySurvivesTerm() throws {
+        let fixture = try makeFixture(colima: false)
+        let fake = FakeProcessTable()
+        let pid: Int32 = 5103
+        let python = "/tmp/gc-fake/python3"
+        let engine = "/tmp/gc-fake/splash"
+        fake.add(id: ProcessTable.ProcIdentity(pid: pid, path: python, startSec: 200, startUsec: 1),
+                 args: [python, "-u", "-P", "-m", "server.server", "/m", "--model", "m",
+                        "--binary", engine, "--port", "8099", "--serve-record", "/tmp/r.json"])
+        FakeProcessTable.install(fake)
+        defer { FakeProcessTable.restore() }
+        // The process exits on TERM: no KILL may be sent to a pid that no longer matches.
+        fake.onSignal = { pid, sig in
+            if sig == SIGTERM { fake.mutate(pid) { $0.alive = false } }
+        }
+        var logs: [String] = []
+        fixture.engine.unloadLocalModels { logs.append($0) }
+        XCTAssertEqual(fake.signals.map { $0.sig }, [SIGTERM],
+                       "TERM exit must not be followed by KILL")
+        XCTAssertTrue(logs.contains { $0.contains("unload models: ok (1 killed)") },
+                      logs.joined(separator: "\n"))
+    }
+
+    // MARK: P2-B item 3: manual termination binds identity and reports unconfirmed exit
+
+    func testTerminateRejectsSamePathWithDifferentStartTime() throws {
+        let fixture = try makeFixture(colima: false)
+        let exe = try fixture.makeSleeper(named: "python3")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: exe)
+        try proc.run()
+        let pid = proc.processIdentifier
+        defer {
+            if ProcessTable.isRunning(pid) { kill(pid, SIGKILL) }
+            proc.waitUntilExit()
+        }
+        var captured: ProcessTable.ProcIdentity?
+        XCTAssertTrue(fixture.waitUntil(timeout: 2) {
+            captured = ProcessTable.identity(of: pid)
+            return captured.map { !$0.path.isEmpty && $0.startSec > 0 } ?? false
+        })
+        let id = try XCTUnwrap(captured)
+
+        XCTAssertEqual(GameEngine.terminate(pid: pid, expectedPath: id.path,
+                                            startSec: id.startSec + 1, startUsec: id.startUsec,
+                                            observeExit: 0.1), .identityMismatch)
+        XCTAssertTrue(ProcessTable.isRunning(pid), "a changed start time must not be signalled")
+        XCTAssertEqual(GameEngine.terminate(pid: pid, expectedPath: id.path,
+                                            startSec: id.startSec, startUsec: id.startUsec + 1,
+                                            observeExit: 0.1), .identityMismatch)
+        XCTAssertTrue(ProcessTable.isRunning(pid))
+        XCTAssertEqual(GameEngine.terminate(pid: pid, expectedPath: id.path,
+                                            startSec: id.startSec, startUsec: id.startUsec,
+                                            observeExit: 1.0), .exited)
+        XCTAssertFalse(ProcessTable.isRunning(pid))
+    }
+
+    func testTerminateReportsStillRunningWhenProcessIgnoresTerm() throws {
+        let fixture = try makeFixture(colima: false)
+        let ready = fixture.root.appendingPathComponent("stubborn.ready")
+        let src = fixture.root.appendingPathComponent("stubborn.c")
+        let exe = fixture.root.appendingPathComponent("python3").path
+        let code = """
+        #include <signal.h>
+        #include <stdio.h>
+        #include <unistd.h>
+        int main(int argc, char **argv) {
+            (void)argc;
+            signal(SIGTERM, SIG_IGN);
+            FILE *f = argv[1] ? fopen(argv[1], "w") : NULL;
+            if (f) { fputs("ready", f); fclose(f); }
+            for (;;) pause();
+            return 0;
+        }
+        """
+        try code.write(to: src, atomically: true, encoding: .utf8)
+        let cc = Process()
+        cc.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+        cc.arguments = ["-O0", "-x", "c", src.path, "-o", exe]
+        try cc.run()
+        cc.waitUntilExit()
+        XCTAssertEqual(cc.terminationStatus, 0, "cc failed building the stubborn stub")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: exe)
+        proc.arguments = [ready.path]
+        try proc.run()
+        let pid = proc.processIdentifier
+        defer {
+            if ProcessTable.isRunning(pid) { kill(pid, SIGKILL) }
+            proc.waitUntilExit()
+        }
+        XCTAssertTrue(fixture.waitUntil(timeout: 2) {
+            FileManager.default.fileExists(atPath: ready.path)
+        }, "stub must install its TERM handler before we signal")
+        let id = try XCTUnwrap(ProcessTable.identity(of: pid))
+        let started = Date()
+        let result = GameEngine.terminate(pid: pid, expectedPath: id.path,
+                                          startSec: id.startSec, startUsec: id.startUsec,
+                                          observeExit: 0.25)
+        XCTAssertEqual(result, .stillRunning,
+                       "a TERM-ignoring process must not be reported as ended")
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.2)
+        XCTAssertTrue(ProcessTable.isRunning(pid))
+    }
 }

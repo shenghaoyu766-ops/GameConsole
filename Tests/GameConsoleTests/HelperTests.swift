@@ -239,11 +239,67 @@ final class HelperTests: GameConsoleTestCase {
 
     func testColimaProcessDetection() {
         XCTAssertTrue(Sampler.isColimaProcess(path: "/Users/x/.colima/_lima/colima/qemu-system-aarch64"))
-        XCTAssertTrue(Sampler.isColimaProcess(path: "/opt/homebrew/bin/limactl"))
+        XCTAssertFalse(Sampler.isColimaProcess(path: "/opt/homebrew/bin/limactl"),
+                       "a bare limactl path proves nothing about Colima")
         XCTAssertFalse(Sampler.isColimaProcess(path: "/Users/x/.lima/default/qemu-system-aarch64"))
         XCTAssertFalse(Sampler.isColimaProcess(path: "/opt/homebrew/Cellar/lima/bin/qemu-system-x86_64"))
         XCTAssertFalse(Sampler.isColimaProcess(path: "/usr/bin/sleep"))
         XCTAssertFalse(Sampler.isColimaProcess(path: ""))
+    }
+
+    // MARK: P2-B item 8: limactl must be classified from argv + Colima instance evidence
+
+    func testColimaLimactlClassificationUsesInstanceEvidence() throws {
+        let fixture = try makeFixture(colima: false)
+        let fm = FileManager.default
+        let home = fixture.home.appendingPathComponent("fakehome")
+        try fm.createDirectory(at: home.appendingPathComponent(".colima/_lima/colima"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: home.appendingPathComponent(".colima/_lima/colima/lima.yaml"))
+        try fm.createDirectory(at: home.appendingPathComponent(".lima/default"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: home.appendingPathComponent(".lima/default/lima.yaml"))
+        let limactl = "/opt/homebrew/bin/limactl"
+
+        XCTAssertEqual(Sampler.colimaActivity(forProcessName: "limactl", path: limactl,
+                                              args: ["limactl", "start", "--name=colima"], home: home),
+                       .running, "colima instance with config/pidfile evidence is running")
+        XCTAssertEqual(Sampler.colimaActivity(forProcessName: "limactl", path: limactl,
+                                              args: ["limactl", "start", "--name", "colima"], home: home),
+                       .running)
+        XCTAssertEqual(Sampler.colimaActivity(forProcessName: "limactl", path: limactl,
+                                              args: ["limactl", "start", "--name", "default"], home: home),
+                       .stopped, "standalone Lima instance is not Colima")
+        XCTAssertEqual(Sampler.colimaActivity(forProcessName: "limactl", path: limactl,
+                                              args: ["limactl", "hostagent", "--pidfile",
+                                                     home.appendingPathComponent(".lima/default/ha.pid").path],
+                                              home: home),
+                       .stopped)
+        XCTAssertEqual(Sampler.colimaActivity(forProcessName: "sleep", path: "/bin/sleep",
+                                              args: ["sleep", "30"], home: home), .stopped)
+        XCTAssertEqual(Sampler.colimaActivity(forProcessName: "limactl", path: limactl,
+                                              args: [], home: home), .unknown,
+                       "bare limactl without argv evidence is unknown, not running")
+        let emptyHome = fixture.home.appendingPathComponent("emptyhome")
+        try fm.createDirectory(at: emptyHome, withIntermediateDirectories: true)
+        XCTAssertEqual(Sampler.colimaActivity(forProcessName: "limactl", path: limactl,
+                                              args: ["limactl", "start", "--name=colima"], home: emptyHome),
+                       .unknown, "missing Colima instance evidence must show unknown")
+        XCTAssertEqual(Sampler.colimaActivity(forProcessName: "qemu-system-aarch64",
+                                              path: "/Users/x/.colima/_lima/colima/qemu-system-aarch64",
+                                              args: [], home: home), .running,
+                       "a process path inside ~/.colima is definitive")
+    }
+
+    func testSamplerUsesColimaProcessActivityFromFakeTable() {
+        let fake = FakeProcessTable()
+        let pid: Int32 = 6001
+        fake.add(id: ProcessTable.ProcIdentity(pid: pid, path: "/opt/homebrew/bin/limactl",
+                                               startSec: 300, startUsec: 1),
+                 args: ["limactl", "start", "--name", "default"], cpuNs: 1, rssBytes: 1)
+        FakeProcessTable.install(fake)
+        defer { FakeProcessTable.restore() }
+        XCTAssertEqual(Sampler().sampleSystem().colimaActivity, .stopped)
+        fake.mutate(pid) { $0.args = [] }
+        XCTAssertEqual(Sampler().sampleSystem().colimaActivity, .unknown)
     }
 
     func testSamplerIsInProcessAndSmoke() {
@@ -315,6 +371,9 @@ final class HelperTests: GameConsoleTestCase {
         XCTAssertFalse(ProcessTable.isSplashEngine(path: "/Applications/Splash.app/Contents/MacOS/Splash", args: ["x", "serve-native"]))
         XCTAssertFalse(ProcessTable.isSplashEngine(path: "/bin/sleep", args: ["/bin/sleep", "serve-native"]))
         XCTAssertFalse(ProcessTable.isSplashEngine(path: "", args: ["serve-native"]))
+        // P2-B item 1: serve-native must be in the splash subcommand slot.
+        XCTAssertFalse(ProcessTable.isSplashEngine(path: appEngine, args: [appEngine, "inspect", "serve-native"]))
+        XCTAssertFalse(ProcessTable.isSplashEngine(path: appEngine, args: [appEngine, "serve", "serve-native"]))
 
         let serverArgs = [
             "/opt/homebrew/Cellar/splash/1.8.1/libexec/python/bin/python3",
@@ -322,6 +381,25 @@ final class HelperTests: GameConsoleTestCase {
             "--binary", brewEngine, "--port", "8099", "--serve-record", "/tmp/r.json",
         ]
         XCTAssertTrue(ProcessTable.isSplashServer(args: serverArgs))
+        // P2-B item 1: -m must be in the interpreter option position and --binary must be Splash.
+        XCTAssertTrue(ProcessTable.isSplashServer(args: [
+            "python3", "-u", "-P", "-m", "server.server", "/models/x", "--model", "m",
+            "--binary", "/Applications/Splash.app/Contents/Resources/splash",
+            "--port", "8099", "--serve-record", "/tmp/r.json",
+        ]))
+        XCTAssertFalse(ProcessTable.isSplashServer(args: [
+            "python3", "tool.py", "-m", "server.server", "--binary", "other", "--serve-record", "r",
+        ]), "a script-mode python's -m argument is not the interpreter module option")
+        XCTAssertFalse(ProcessTable.isSplashServer(args: [
+            "python3", "tool.py", "-m", "server.server", "--binary", brewEngine, "--serve-record", "r",
+        ]))
+        XCTAssertFalse(ProcessTable.isSplashServer(args: [
+            "python3", "-m", "server.server", "--binary", "other", "--serve-record", "r",
+        ]), "--binary must point at a Splash engine/binary directory")
+        XCTAssertFalse(ProcessTable.isSplashServer(args: [
+            "python3", "-u", "-P", "-m", "server.server", "--binary", "/usr/bin/true",
+            "--serve-record", "r",
+        ]))
         XCTAssertFalse(ProcessTable.isSplashServer(args: ["python3", "-m", "other.server", "--serve-record", "r", "--binary", "b"]))
         XCTAssertFalse(ProcessTable.isSplashServer(args: ["python3", "server.server", "--serve-record", "r", "--binary", "b"]))
         XCTAssertFalse(ProcessTable.isSplashServer(args: ["python3", "-m", "server.server", "--binary", "b"]))
@@ -390,6 +468,67 @@ final class HelperTests: GameConsoleTestCase {
         XCTAssertGreaterThan(pid, 0)
         let logged = fixture.waitUntil { fixture.selfLogText.contains("--guard --flag") }
         XCTAssertTrue(logged, "detached child should run and log its args: \(fixture.selfLogText)")
+    }
+
+    // MARK: P2-B item 4: sync timeout must clean up the whole process group and close the pipe
+
+    func testSyncTimeoutKillsProcessGroupAndClosesInheritedPipe() throws {
+        let fixture = try makeFixture(colima: false)
+        let ready = fixture.root.appendingPathComponent("grandchild.pid")
+        let parentMarker = fixture.root.appendingPathComponent("parent.term")
+        let src = fixture.root.appendingPathComponent("stubborn-group.c")
+        let exe = fixture.root.appendingPathComponent("stubborn-group").path
+        let code = """
+        #include <fcntl.h>
+        #include <signal.h>
+        #include <stdio.h>
+        #include <unistd.h>
+        static const char *parent_marker;
+        static void on_term(int sig) {
+            (void)sig;
+            int fd = open(parent_marker, O_WRONLY | O_CREAT, 0644);
+            if (fd >= 0) { write(fd, "term", 4); close(fd); }
+            _exit(0);
+        }
+        int main(int argc, char **argv) {
+            parent_marker = argc > 2 ? argv[2] : NULL;
+            pid_t child = fork();
+            if (child == 0) {
+                signal(SIGTERM, SIG_IGN);
+                if (argc > 1) {
+                    FILE *f = fopen(argv[1], "w");
+                    if (f) { fprintf(f, "%d\\n", getpid()); fclose(f); }
+                }
+                for (;;) pause();
+            }
+            signal(SIGTERM, on_term);
+            for (;;) pause();
+        }
+        """
+        try code.write(to: src, atomically: true, encoding: .utf8)
+        let cc = Process()
+        cc.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+        cc.arguments = ["-O0", "-x", "c", src.path, "-o", exe]
+        try cc.run()
+        cc.waitUntilExit()
+        XCTAssertEqual(cc.terminationStatus, 0, "cc failed building the timeout stub")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe)
+
+        let started = Date()
+        let result = ProcessRunner.runAndWait(exe, args: [ready.path, parentMarker.path],
+                                              env: fixture.env, timeout: 0.6)
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertEqual(result.status, 124, result.output)
+        XCTAssertTrue(result.output.contains("timed out after"), result.output)
+        XCTAssertLessThan(elapsed, 0.6 + 2.2, "timeout cleanup must be bounded (elapsed \(elapsed))")
+        XCTAssertGreaterThanOrEqual(elapsed, 0.5)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: parentMarker.path),
+                      "the parent must receive TERM and exit during the first cleanup phase")
+        let text = fixture.readText(ready).trimmingCharacters(in: .whitespacesAndNewlines)
+        let childPID = try XCTUnwrap(Int32(text), "grandchild must have recorded its pid: \(text)")
+        XCTAssertTrue(fixture.waitUntil(timeout: 2) { !ProcessTable.isRunning(childPID) },
+                      "TERM-ignoring grandchild holding the pipe must be killed with its group")
+        XCTAssertFalse(ProcessTable.isRunning(childPID))
     }
 
     // MARK: Worker lock probing / identity-bound escalation
