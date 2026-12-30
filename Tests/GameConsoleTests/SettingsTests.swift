@@ -176,4 +176,42 @@ final class SettingsTests: GameConsoleTestCase {
         GameEngine.applyWakeRestagger(&wakeQueue, now: 1000, staggerBase: Int.max)
         XCTAssertEqual(wakeQueue.pending[0].due, 1000 + Double(GameEngine.maxStaggerSeconds))
     }
+
+    // MARK: P2-B item 5: settings are persisted before the UI publishes them
+
+    func testSettingsSaveFailureKeepsOldValueAndEngineActionConsistent() throws {
+        let fixture = try makeFixture(colima: true, colimaRunning: true)
+        try fixture.writeJobs([])
+        save(fixture) { s in
+            s.stopColima = true
+            s.unloadModels = false
+        }
+        let before = SettingsStore.load(fixture.env)
+        SettingsStore.testSaveOverride = { _, _ in false }
+        defer { SettingsStore.testSaveOverride = nil }
+
+        let outcome = SettingsStore.updating(fixture.env, current: before) { $0.stopColima = false }
+        XCTAssertFalse(outcome.saved)
+        XCTAssertFalse(outcome.changed)
+        XCTAssertEqual(outcome.settings, before)
+        XCTAssertTrue(outcome.settings.stopColima, "failed save must keep the previous toggle value")
+        XCTAssertEqual(SettingsStore.load(fixture.env), before,
+                       "the settings file must still hold the old value")
+
+        // State writes still succeed while only the settings write fails; the engine acts on the
+        // persisted old value, matching the reverted UI toggle.
+        let on = fixture.engine.turnOn()
+        XCTAssertTrue(on.ok, on.output)
+        XCTAssertNotNil(JobStore.loadState(fixture.env), "state write must still succeed")
+        XCTAssertTrue(fixture.colimaLogText.contains("stop"), fixture.colimaLogText)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.colimaRunningFile.path))
+
+        // With the save working, the new value is returned and published after persisting.
+        SettingsStore.testSaveOverride = nil
+        let ok = SettingsStore.updating(fixture.env, current: before) { $0.stopColima = false }
+        XCTAssertTrue(ok.saved)
+        XCTAssertTrue(ok.changed)
+        XCTAssertFalse(ok.settings.stopColima)
+        XCTAssertFalse(SettingsStore.load(fixture.env).stopColima)
+    }
 }
