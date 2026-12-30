@@ -51,15 +51,11 @@ public struct HermesEnv: Sendable {
         }
         // Hermes is optional: without it the console still unloads models and stops colima.
         // Search the usual install locations because a Finder-launched app has a minimal PATH.
-        let localBin = home.appendingPathComponent(".local/bin").path
+        let searchPath = mergedSearchEnv(env)["PATH"]
         var hermes = (env["HERMES_BIN"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if !hermes.isEmpty {
             hermes = (hermes as NSString).expandingTildeInPath
-        } else if let found = firstExecutable([
-            localBin + "/hermes", "/opt/homebrew/bin/hermes", "/usr/local/bin/hermes",
-        ]) {
-            hermes = found
-        } else if let found = findInPath("hermes", env: mergedSearchEnv(env)) {
+        } else if let found = resolveCommand("hermes", pathEnv: searchPath) {
             hermes = found
         } else {
             hermes = "hermes"
@@ -67,12 +63,8 @@ public struct HermesEnv: Sendable {
         var colima: String? = nil
         if let raw = env["GAMECONSOLE_COLIMA_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
             colima = (raw as NSString).expandingTildeInPath
-        } else if let c = firstExecutable([
-            "/opt/homebrew/bin/colima", "/usr/local/bin/colima", localBin + "/colima",
-        ]) {
-            colima = c
         } else {
-            colima = findInPath("colima", env: mergedSearchEnv(env))
+            colima = resolveCommand("colima", pathEnv: searchPath)
         }
         return HermesEnv(hermesHome: hermesHome, hermesBin: hermes, colimaBin: colima)
     }
@@ -81,14 +73,35 @@ public struct HermesEnv: Sendable {
         merged["PATH"] = env["PATH"].map { searchPathPrefix + ":" + $0 } ?? searchPathPrefix
         return merged
     }
-    private static func firstExecutable(_ paths: [String]) -> String? {
-        paths.first { FileManager.default.isExecutableFile(atPath: $0) }
+    static let defaultSearchPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    /// Single source of truth for resolving a command to an executable path: availability
+    /// detection, dry-run planning and execution all use this.
+    /// - A value containing `/` (or starting with `~`) is a path: `~` is expanded and the file
+    ///   must be executable, otherwise the command does not resolve.
+    /// - A bare command name is looked up in `pathEnv` only; the working directory is never
+    ///   searched, so a missing command fails instead of running `./<name>` from cwd.
+    static func resolveCommand(_ raw: String, pathEnv: String?) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else { return nil }
+        if trimmed.contains("/") || trimmed.hasPrefix("~") {
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            return executableFile(expanded) ? expanded : nil
+        }
+        return findInPath(trimmed, env: ["PATH": pathEnv ?? defaultSearchPath])
+    }
+    /// Executable regular file (directories carry the x bit too, but are not runnable).
+    private static func executableFile(_ path: String) -> Bool {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else {
+            return false
+        }
+        return FileManager.default.isExecutableFile(atPath: path)
     }
     static func findInPath(_ name: String, env: [String: String]) -> String? {
-        let path = env["PATH"] ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        let path = env["PATH"] ?? defaultSearchPath
         for dir in path.split(separator: ":") {
             let p = String(dir) + "/" + name
-            if FileManager.default.isExecutableFile(atPath: p) { return p }
+            if executableFile(p) { return p }
         }
         return nil
     }

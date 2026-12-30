@@ -181,12 +181,10 @@ public enum AgentCatalog {
         return (list, nil)
     }
 
+    /// Availability uses the same resolver as execution (see `HermesEnv.resolveCommand`):
+    /// path-like commands expand `~` and must be executable; bare names come from PATH only.
     static func executableExists(_ raw: String, env: HermesEnv) -> Bool {
-        let cmd = (raw as NSString).expandingTildeInPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cmd.isEmpty else { return false }
-        if cmd.contains("/") { return FileManager.default.isExecutableFile(atPath: cmd) }
-        let path = env.childEnvironment()["PATH"] ?? ""
-        return HermesEnv.findInPath(cmd, env: ["PATH": path]) != nil
+        HermesEnv.resolveCommand(raw, pathEnv: env.childEnvironment()["PATH"]) != nil
     }
 
     /// Hooks run only when their executable is installed (commands, else the pause argv[0]).
