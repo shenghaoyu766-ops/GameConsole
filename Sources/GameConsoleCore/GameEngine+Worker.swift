@@ -438,24 +438,38 @@ extension GameEngine {
                 }
             }
             if queue.colimaPending {
-                if env.colimaBin != nil {
-                    if (ProcessRunner.colimaStatus(env) ?? 1) != 0 {
-                        JobStore.queueLog(env, "colima: starting")
-                        _ = ProcessRunner.colimaStart(env)
-                    }
-                    if ProcessRunner.colimaStatus(env) == 0 {
-                        queue.colimaPending = false
-                        pendingClearedColima = true
-                        pendingDeltaActive = true
-                        JobStore.queueLog(env, "colima: up")
-                    } else {
-                        JobStore.queueLog(env, "colima: not up yet, retrying next tick")
-                    }
-                } else {
+                switch ProcessRunner.colimaState(env) {
+                case .notInstalled:
                     queue.colimaPending = false
                     pendingClearedColima = true
                     pendingDeltaActive = true
                     JobStore.queueLog(env, "warn  colima not installed; dropping colima from queue")
+                case .running:
+                    queue.colimaPending = false
+                    pendingClearedColima = true
+                    pendingDeltaActive = true
+                    JobStore.queueLog(env, "colima: up")
+                case .stopped:
+                    JobStore.queueLog(env, "colima: starting")
+                    _ = ProcessRunner.colimaStart(env)
+                    switch ProcessRunner.colimaState(env) {
+                    case .running:
+                        queue.colimaPending = false
+                        pendingClearedColima = true
+                        pendingDeltaActive = true
+                        JobStore.queueLog(env, "colima: up")
+                    case .notInstalled:
+                        queue.colimaPending = false
+                        pendingClearedColima = true
+                        pendingDeltaActive = true
+                        JobStore.queueLog(env, "warn  colima not installed; dropping colima from queue")
+                    case .stopped:
+                        JobStore.queueLog(env, "colima: not up yet, retrying next tick")
+                    case .unknown(let why):
+                        JobStore.queueLog(env, "colima: status unknown (\(why)); retrying next tick")
+                    }
+                case .unknown(let why):
+                    JobStore.queueLog(env, "colima: status unknown (\(why)); retrying next tick")
                 }
             }
             // Fresh timestamps after blocking work (colima start can take minutes): a slow tick is

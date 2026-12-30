@@ -366,4 +366,177 @@ final class HermesGatewayTests: GameConsoleTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: stubs.loaded.path))
         XCTAssertGreaterThanOrEqual(matches, 3, "the rollback write must be retried")
     }
+
+    // MARK: P2: gateway probe three-state, unconfirmed suspend, pending services
+
+    private func makeSequencedLaunchctl(_ fixture: TestFixture, loadedPrints: Int = 1,
+                                        afterLoadedStatus: Int, bootoutExit: Int = 0) throws -> (launchctl: URL, plist: URL, log: URL) {
+        let root = fixture.root
+        let plist = root.appendingPathComponent("seq.plist")
+        try """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict><key>Label</key><string>com.gameconsole.test.seq</string></dict></plist>
+        """.write(to: plist, atomically: true, encoding: .utf8)
+        let launchctl = root.appendingPathComponent("seq-launchctl")
+        let counter = root.appendingPathComponent("seq-counter")
+        let log = root.appendingPathComponent("seq-launchctl.log")
+        let script = """
+        #!/bin/sh
+        echo "$@" >> '\(log.path)'
+        case "${1:-}" in
+          print)
+            n=0
+            [ -f '\(counter.path)' ] && n=$(cat '\(counter.path)')
+            n=$((n + 1))
+            echo "$n" > '\(counter.path)'
+            if [ "$n" -le \(loadedPrints) ]; then echo loaded; exit 0; fi
+            exit \(afterLoadedStatus)
+            ;;
+          bootout)
+            exit \(bootoutExit)
+            ;;
+          bootstrap)
+            exit 0
+            ;;
+        esac
+        exit 2
+        """
+        try script.write(to: launchctl, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launchctl.path)
+        setTestEnv("GAMECONSOLE_GATEWAY_PLIST", plist.path)
+        setTestEnv("GAMECONSOLE_GATEWAY_LABEL", "com.gameconsole.test.seq")
+        setTestEnv("GAMECONSOLE_LAUNCHCTL_BIN", launchctl.path)
+        setTestEnv("GAMECONSOLE_GATEWAY_TIMEOUT", "0.2")
+        return (launchctl, plist, log)
+    }
+
+    func testGatewayProbeLoadedThenAbsentRollsBackSuspendedFlag() throws {
+        let fixture = try makeFixture(colima: false)
+        defer { clearStubEnv() }
+        let stubs = try makeSequencedLaunchctl(fixture, loadedPrints: 1, afterLoadedStatus: 113)
+        try writeEmptyCatalog(fixture)
+        saveSettings(fixture, quitAgents: true)
+        let result = fixture.engine.turnOn()
+        XCTAssertTrue(result.ok, result.output)
+        XCTAssertTrue(result.output.contains("skip  Hermes gateway not running"), result.output)
+        let state = try XCTUnwrap(JobStore.loadState(fixture.env))
+        XCTAssertFalse(state.gatewaySuspended, "no bootout happened: flag must not stay suspended")
+        let log = launchctlLog(Stubs(plist: stubs.plist, launchctl: stubs.launchctl, loaded: fixture.root,
+                                     log: stubs.log, failBootstrap: fixture.root, failBootout: fixture.root))
+        XCTAssertFalse(log.contains("bootout"), log)
+    }
+
+    func testGatewayProbeUnknownAfterFailedBootoutKeepsSuspendedIntent() throws {
+        let fixture = try makeFixture(colima: false)
+        defer { clearStubEnv() }
+        let stubs = try makeSequencedLaunchctl(fixture, loadedPrints: 2, afterLoadedStatus: 124, bootoutExit: 5)
+        try writeEmptyCatalog(fixture)
+        saveSettings(fixture, quitAgents: true)
+        let result = fixture.engine.turnOn()
+        XCTAssertTrue(result.ok, result.output)
+        XCTAssertTrue(result.output.contains("could not confirm Hermes gateway suspension"), result.output)
+        XCTAssertTrue(result.output.contains("keeping it flagged suspended"), result.output)
+        let state = try XCTUnwrap(JobStore.loadState(fixture.env))
+        XCTAssertTrue(state.gatewaySuspended, "unknown gateway state must keep the restore intent")
+        let log = launchctlLog(Stubs(plist: stubs.plist, launchctl: stubs.launchctl, loaded: fixture.root,
+                                     log: stubs.log, failBootstrap: fixture.root, failBootout: fixture.root))
+        XCTAssertTrue(log.contains("bootout"), log)
+    }
+
+    func testGatewayLoadStateClassifiesTimeoutMissingAndPermissionAsUnknown() throws {
+        let fixture = try makeFixture(colima: false)
+        defer { clearStubEnv() }
+        let plist = fixture.root.appendingPathComponent("probe.plist")
+        try Data().write(to: plist)
+        let launchctl = fixture.root.appendingPathComponent("probe-launchctl")
+        try "#!/bin/sh\nexit 0\n".write(to: launchctl, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launchctl.path)
+        setTestEnv("GAMECONSOLE_GATEWAY_PLIST", plist.path)
+        setTestEnv("GAMECONSOLE_GATEWAY_LABEL", "com.gameconsole.test.probe")
+        setTestEnv("GAMECONSOLE_LAUNCHCTL_BIN", launchctl.path)
+        XCTAssertEqual(HermesGateway.loadState(fixture.env), .loaded)
+
+        let cases: [(String, String, String)] = [
+            ("timeout 124", "#!/bin/sh\nexit 124\n", "timed out"),
+            ("exit 127", "#!/bin/sh\necho missing-bin >&2\nexit 127\n", "could not run launchctl"),
+            ("permission", "#!/bin/sh\necho 'Operation not permitted' >&2\nexit 1\n", "permission"),
+            ("absent 113", "#!/bin/sh\necho 'Could not find service' >&2\nexit 113\n", "absent"),
+        ]
+        for (label, body, expected) in cases {
+            try body.write(to: launchctl, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: launchctl.path)
+            let state = HermesGateway.loadState(fixture.env)
+            if label == "absent 113" {
+                XCTAssertEqual(state, .absent, label)
+                XCTAssertFalse(HermesGateway.isLoaded(fixture.env), "absent is not loaded and not unknown")
+            } else {
+                guard case .unknown(let why) = state else {
+                    XCTFail("\(label) must be unknown, got \(state)")
+                    continue
+                }
+                XCTAssertTrue(why.contains(expected), "\(label): \(why)")
+                XCTAssertFalse(HermesGateway.isLoaded(fixture.env), "unknown must not be reported loaded")
+            }
+        }
+        // Missing / not executable launchctl binary resolves to status 127 -> unknown.
+        setTestEnv("GAMECONSOLE_LAUNCHCTL_BIN", fixture.root.appendingPathComponent("no-such-launchctl").path)
+        guard case .unknown(let why) = HermesGateway.loadState(fixture.env) else {
+            XCTFail("missing launchctl must be unknown")
+            return
+        }
+        XCTAssertTrue(why.contains("could not run launchctl"), why)
+    }
+
+    func testGatewayUnknownWithAdoptedPendingKeepsIntentAndNoBootout() throws {
+        let fixture = try makeFixture(colima: false)
+        defer { clearStubEnv() }
+        let stubs = try makeSequencedLaunchctl(fixture, loadedPrints: 0, afterLoadedStatus: 124)
+        try writeEmptyCatalog(fixture)
+        saveSettings(fixture, quitAgents: true)
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(version: 2, started: now, lastTick: now,
+                                        colimaPending: false, pending: [], gatewayPending: true))
+        let result = fixture.engine.turnOn()
+        XCTAssertTrue(result.ok, result.output)
+        XCTAssertTrue(result.output.contains("could not determine Hermes gateway state"), result.output)
+        let state = try XCTUnwrap(JobStore.loadState(fixture.env))
+        XCTAssertTrue(state.gatewaySuspended, "adopted pending intent must survive unknown probe")
+        let log = launchctlLog(Stubs(plist: stubs.plist, launchctl: stubs.launchctl, loaded: fixture.root,
+                                     log: stubs.log, failBootstrap: fixture.root, failBootout: fixture.root))
+        XCTAssertFalse(log.contains("bootout"), "unknown probe must not bootout: \(log)")
+    }
+
+    func testOffWithCorruptJobsStillRestoresGatewayOnlyState() throws {
+        let fixture = try makeFixture(colima: false)
+        defer { clearStubEnv() }
+        let stubs = try makeStubs(fixture, loaded: false)
+        try writeEmptyCatalog(fixture)
+        saveSettings(fixture, quitAgents: true)
+        try "not json".write(to: fixture.env.jobsFile, atomically: true, encoding: .utf8)
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(
+            on: true, since: "s", pausedJobs: [], gatewaySuspended: true)))
+        let off = fixture.engine.turnOff(now: true)
+        XCTAssertTrue(off.ok, off.output)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stubs.loaded.path), "gateway must be bootstrapped")
+        XCTAssertNil(JobStore.loadState(fixture.env))
+        XCTAssertFalse(stubs.plist.path.isEmpty)
+    }
+
+    func testStatusReportsGatewayOnlyPendingWork() throws {
+        let fixture = try makeFixture(colima: false)
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(version: 2, started: now, lastTick: now,
+                                        colimaPending: false, pending: [], gatewayPending: true))
+        let report = fixture.engine.status()
+        XCTAssertEqual(report.pending, 0)
+        XCTAssertTrue(report.gatewayPending)
+        XCTAssertFalse(report.colimaPending)
+        XCTAssertTrue(report.hasPendingWork, "gateway-only queue still has pending work")
+        let built = CLI.buildStatusLines(report: report, env: fixture.env,
+                                         metrics: SystemMetrics(freeMemPct: 50))
+        XCTAssertFalse(built.hasUnknown)
+        XCTAssertTrue(built.lines.contains { $0.contains("restore queue: 0 jobs pending") && $0.contains("Hermes gateway restore pending") },
+                      built.lines.joined(separator: "\n"))
+    }
 }

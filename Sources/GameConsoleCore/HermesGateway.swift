@@ -11,6 +11,17 @@ enum HermesGateway {
         case notRunning
         case suspended
         case failed(String)
+        /// The service may or may not be unloaded (probe timed out / errored after bootout).
+        case unconfirmed(String)
+    }
+
+    /// Three-state launchctl probe: loaded, confirmed absent (113), or unknown (timeout,
+    /// missing/not-executable launchctl, permission error, unexpected status). Unknown must
+    /// never be treated as "not running".
+    enum LoadState: Equatable {
+        case loaded
+        case absent
+        case unknown(String)
     }
 
     enum ResumeOutcome: Equatable {
@@ -67,26 +78,59 @@ enum HermesGateway {
         return 15
     }
 
-    static func isLoaded(_ env: HermesEnv) -> Bool {
-        guard isManaged(env) else { return false }
+    static func loadState(_ env: HermesEnv) -> LoadState {
+        guard isManaged(env) else { return .absent }
         let result = ProcessRunner.runAndWait(
             launchctlPath(env), args: ["print", serviceTarget(env)], env: env, timeout: 10
         )
-        return result.status == 0
+        if result.status == 0 { return .loaded }
+        let detail = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.status == 113 || detail.contains("Could not find service") { return .absent }
+        if result.status == 124 { return .unknown("launchctl print timed out") }
+        if result.status == 127 { return .unknown("could not run launchctl: \(detail)") }
+        if detail.localizedCaseInsensitiveContains("not permitted")
+            || detail.localizedCaseInsensitiveContains("permission denied") {
+            return .unknown("permission error: \(detail)")
+        }
+        return .unknown(detail.isEmpty ? "launchctl print failed (status \(result.status))"
+                         : "launchctl print failed (status \(result.status)): \(detail.prefix(120))")
+    }
+
+    static func isLoaded(_ env: HermesEnv) -> Bool {
+        loadState(env) == .loaded
     }
 
     /// Unload the LaunchAgent so KeepAlive cannot relaunch the gateway while game mode is on.
     /// Returns `.suspended` only after `launchctl print` confirms the service is gone.
     static func suspend(_ env: HermesEnv) -> SuspendOutcome {
         guard isManaged(env) else { return .notManaged }
-        guard isLoaded(env) else { return .notRunning }
+        switch loadState(env) {
+        case .absent:
+            return .notRunning
+        case .unknown(let why):
+            return .failed("could not determine gateway state: \(why)")
+        case .loaded:
+            break
+        }
         let result = ProcessRunner.runAndWait(
             launchctlPath(env), args: ["bootout", serviceTarget(env)], env: env, timeout: 20
         )
         let deadline = Date().addingTimeInterval(settleTimeout())
-        while Date() < deadline {
-            if !isLoaded(env) { return .suspended }
+        var lastUnknown: String?
+        while true {
+            switch loadState(env) {
+            case .absent:
+                return .suspended
+            case .loaded:
+                lastUnknown = nil
+            case .unknown(let why):
+                lastUnknown = why
+            }
+            if Date() >= deadline { break }
             Thread.sleep(forTimeInterval: 0.2)
+        }
+        if let lastUnknown {
+            return .unconfirmed("could not confirm gateway state: \(lastUnknown)")
         }
         return .failed(errorSummary(result, fallback: "launchctl bootout did not stop the service"))
     }
@@ -95,14 +139,26 @@ enum HermesGateway {
     static func resume(_ env: HermesEnv) -> ResumeOutcome {
         guard let plist = plistURL(env: env),
               FileManager.default.fileExists(atPath: plist.path) else { return .notManaged }
-        if isLoaded(env) { return .alreadyRunning }
+        switch loadState(env) {
+        case .loaded:
+            return .alreadyRunning
+        case .unknown(let why):
+            return .failed("could not determine gateway state: \(why)")
+        case .absent:
+            break
+        }
         let result = ProcessRunner.runAndWait(
             launchctlPath(env), args: ["bootstrap", "gui/\(getuid())", plist.path],
             env: env, timeout: 20
         )
         let deadline = Date().addingTimeInterval(settleTimeout())
         while Date() < deadline {
-            if isLoaded(env) { return .resumed }
+            switch loadState(env) {
+            case .loaded:
+                return .resumed
+            case .absent, .unknown:
+                break
+            }
             Thread.sleep(forTimeInterval: 0.2)
         }
         return .failed(errorSummary(result, fallback: "launchctl bootstrap did not load the service"))

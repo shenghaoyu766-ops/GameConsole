@@ -111,9 +111,9 @@ struct DashboardView: View {
             chip("Swap \(swapText)", color: .secondary)
             dotSeparator
             colimaChip
-            if model.status.pending > 0 {
+            if model.status.hasPendingWork {
                 dotSeparator
-                chip("\(lang.pick("恢复排队", "Restore queue")) \(model.status.pending)", color: .orange)
+                chip(queueChipText, color: .orange)
             }
         }.padding(.horizontal, 2)
     }
@@ -134,6 +134,14 @@ struct DashboardView: View {
     private func chip(_ text: String, color: Color) -> some View {
         Text(text).font(.system(size: 10.5, weight: .medium)).foregroundStyle(color).fixedSize()
     }
+    private var queueChipText: String {
+        var parts: [String] = []
+        if model.status.pending > 0 { parts.append("\(model.status.pending)") }
+        if model.status.colimaPending { parts.append("colima") }
+        if model.status.gatewayPending { parts.append(lang.pick("网关", "gateway")) }
+        let detail = parts.isEmpty ? "\(model.status.pending)" : parts.joined(separator: " · ")
+        return "\(lang.pick("恢复排队", "Restore queue")) \(detail)"
+    }
     private var dotSeparator: some View {
         Text("·").font(.system(size: 10.5, weight: .bold)).foregroundStyle(.tertiary).fixedSize()
     }
@@ -152,7 +160,7 @@ struct DashboardView: View {
                     .frame(maxWidth: .infinity).padding(.vertical, 7).contentShape(Rectangle())
                 }.buttonStyle(PrimaryButtonStyle(color: model.isGameOn ? .blue : .green)).disabled(model.busy)
             }
-            if model.status.state == nil && model.status.pending > 0 {
+            if model.status.state == nil && model.status.hasPendingWork {
                 Button {
                     model.resumeQueueNow()
                 } label: {

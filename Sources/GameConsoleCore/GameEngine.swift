@@ -28,8 +28,41 @@ public final class GameEngine {
         JobStore.loadState(env)?.on == true
     }
     public func status() -> StatusReport {
-        let state = JobStore.loadState(env)
-        let pending = JobStore.loadQueue(env)?.pending.count ?? 0
+        let stateOutcome = JobStore.loadStateOutcome(env)
+        let queueOutcome = JobStore.loadQueueOutcome(env)
+        let state: GameState?
+        let stateStatus: StatusLoadState
+        switch stateOutcome {
+        case .ok(let s):
+            state = s
+            stateStatus = .ok
+        case .missing:
+            state = nil
+            stateStatus = .missing
+        case .corrupt:
+            state = nil
+            stateStatus = .corrupt
+        case .ioError(let why):
+            state = nil
+            stateStatus = .unreadable(why)
+        }
+        var pending = 0
+        var colimaPending = false
+        var gatewayPending = false
+        let queueStatus: StatusLoadState
+        switch queueOutcome {
+        case .ok(let q):
+            pending = q.pending.count
+            colimaPending = q.colimaPending
+            gatewayPending = q.gatewayPending
+            queueStatus = .ok
+        case .missing:
+            queueStatus = .missing
+        case .corrupt:
+            queueStatus = .corrupt
+        case .ioError(let why):
+            queueStatus = .unreadable(why)
+        }
         let jobs = JobStore.loadJobs(env)
         let protect = JobStore.loadProtect(env)
         var allJobs = jobs
@@ -46,7 +79,12 @@ public final class GameEngine {
             workerRunning: workerRunning(),
             jobs: allJobs,
             protectedIds: Set(protect.protectedIds),
-            protectedNames: Set(protect.protectedNames)
+            protectedNames: Set(protect.protectedNames),
+            stateStatus: stateStatus,
+            queueStatus: queueStatus,
+            colimaState: ProcessRunner.colimaState(env),
+            colimaPending: colimaPending,
+            gatewayPending: gatewayPending
         )
     }
     /// Launches the existing restore worker when a persisted queue has work, game mode is off,
@@ -267,8 +305,15 @@ public final class GameEngine {
                 }
                 if settings.quitAgentApps {
                     let managedGateway = HermesGateway.isManaged(env)
-                    if managedGateway && HermesGateway.isLoaded(env) {
-                        log("plan  suspend Hermes gateway (launchd)")
+                    if managedGateway {
+                        switch HermesGateway.loadState(env) {
+                        case .loaded:
+                            log("plan  suspend Hermes gateway (launchd)")
+                        case .absent:
+                            break
+                        case .unknown(let why):
+                            log("warn  could not determine Hermes gateway state: \(why)")
+                        }
                     }
                     let plan = AgentControl.quitPlan(
                         catalog.providers,
@@ -453,41 +498,62 @@ public final class GameEngine {
             var partialFailure = false
             if settings.quitAgentApps {
                 let managedGateway = HermesGateway.isManaged(env)
-                if managedGateway && HermesGateway.isLoaded(env) {
-                    var marked = current
-                    marked.gatewaySuspended = true
-                    // Record the suspension BEFORE unloading launchd: never bootout the gateway
-                    // without a durable restore record.
-                    if JobStore.saveState(env, marked) {
-                        current.gatewaySuspended = true
-                        gatewaySuspended = true
-                        progress?(.suspendingGateway)
-                        switch HermesGateway.suspend(env) {
-                        case .suspended:
-                            log("suspend Hermes gateway (launchd)")
-                        case .notRunning:
-                            log("skip  Hermes gateway not running")
-                        case .notManaged:
-                            log("warn  Hermes gateway is not managed by launchd")
-                        case .failed(let why):
-                            log("warn  could not suspend Hermes gateway: \(why)")
-                            if HermesGateway.isLoaded(env) {
-                                gatewaySuspended = adoptedGatewayPending
-                                var rolled = current
-                                rolled.gatewaySuspended = adoptedGatewayPending
-                                if saveStateWithRetry(rolled) {
-                                    current.gatewaySuspended = adoptedGatewayPending
-                                } else {
-                                    // Conservative: leave the persisted flag set so `off` still
-                                    // resumes the gateway instead of leaving it down untracked.
-                                    gatewaySuspended = true
-                                    log("warn  could not roll back state after failed gateway suspend; keeping the gateway flagged suspended")
-                                }
-                            }
-                        }
+                func rollbackGatewayFlag() {
+                    gatewaySuspended = adoptedGatewayPending
+                    var rolled = current
+                    rolled.gatewaySuspended = adoptedGatewayPending
+                    if saveStateWithRetry(rolled) {
+                        current.gatewaySuspended = adoptedGatewayPending
                     } else {
-                        log("warn  could not record Hermes gateway suspension in state; leaving the gateway running")
-                        partialFailure = true
+                        // Conservative: leave the persisted flag set so `off` still
+                        // resumes the gateway instead of leaving it down untracked.
+                        gatewaySuspended = true
+                        log("warn  could not roll back state after failed gateway suspend; keeping the gateway flagged suspended")
+                    }
+                }
+                if managedGateway {
+                    switch HermesGateway.loadState(env) {
+                    case .absent:
+                        log("skip  Hermes gateway not running")
+                    case .unknown(let why):
+                        log("warn  could not determine Hermes gateway state: \(why)")
+                    case .loaded:
+                        var marked = current
+                        marked.gatewaySuspended = true
+                        // Record the suspension BEFORE unloading launchd: never bootout the gateway
+                        // without a durable restore record.
+                        if JobStore.saveState(env, marked) {
+                            current.gatewaySuspended = true
+                            gatewaySuspended = true
+                            progress?(.suspendingGateway)
+                            switch HermesGateway.suspend(env) {
+                            case .suspended:
+                                log("suspend Hermes gateway (launchd)")
+                            case .notRunning:
+                                log("skip  Hermes gateway not running")
+                                rollbackGatewayFlag()
+                            case .notManaged:
+                                log("warn  Hermes gateway is not managed by launchd")
+                                rollbackGatewayFlag()
+                            case .failed(let why):
+                                log("warn  could not suspend Hermes gateway: \(why)")
+                                switch HermesGateway.loadState(env) {
+                                case .loaded:
+                                    rollbackGatewayFlag()
+                                case .absent:
+                                    log("suspend Hermes gateway (launchd)")
+                                case .unknown(let probeWhy):
+                                    log("warn  gateway state unknown after failed suspend (\(probeWhy)); keeping it flagged suspended for verification")
+                                    gatewaySuspended = true
+                                }
+                            case .unconfirmed(let why):
+                                log("warn  could not confirm Hermes gateway suspension: \(why); keeping it flagged suspended for verification")
+                                gatewaySuspended = true
+                            }
+                        } else {
+                            log("warn  could not record Hermes gateway suspension in state; leaving the gateway running")
+                            partialFailure = true
+                        }
                     }
                 }
                 // Launcher-managed Hermes processes are handled above; killing them through
@@ -508,9 +574,19 @@ public final class GameEngine {
                     log("warn  could not record the stopped colima in state")
                 }
             }
+            func stopColimaNow() -> Bool {
+                progress?(.stoppingColima)
+                if ProcessRunner.colimaStop(env) {
+                    markColimaStopped()
+                    log("colima stopped")
+                    return true
+                }
+                log("warn  colima stop failed; leaving it running")
+                return false
+            }
             if !settings.stopColima {
                 if adoptedColimaPending {
-                    if env.colimaBin != nil, (ProcessRunner.colimaStatus(env) ?? 1) != 0 {
+                    if env.colimaBin != nil, case .stopped = ProcessRunner.colimaState(env) {
                         markColimaStopped()
                         log("colima already stopped")
                     } else {
@@ -526,28 +602,30 @@ public final class GameEngine {
                     log("warn  colima not installed; skipping VM stop")
                 }
             } else if adoptedColimaPending {
-                if ProcessRunner.colimaStatus(env) == 0 {
-                    progress?(.stoppingColima)
-                    if ProcessRunner.colimaStop(env) {
-                        markColimaStopped()
-                        log("colima stopped")
-                    } else {
-                        log("warn  colima stop failed; leaving it running")
-                    }
-                } else {
+                switch ProcessRunner.colimaState(env) {
+                case .running:
+                    _ = stopColimaNow()
+                case .stopped:
                     markColimaStopped()
                     log("colima already stopped")
-                }
-            } else if ProcessRunner.colimaStatus(env) == 0 {
-                progress?(.stoppingColima)
-                if ProcessRunner.colimaStop(env) {
-                    markColimaStopped()
-                    log("colima stopped")
-                } else {
-                    log("warn  colima stop failed; leaving it running")
+                case .unknown(let why):
+                    log("warn  could not determine colima state: \(why); trying to stop it")
+                    _ = stopColimaNow()
+                case .notInstalled:
+                    log("warn  colima not installed; dropping pending colima restore")
                 }
             } else {
-                log("skip  colima not running")
+                switch ProcessRunner.colimaState(env) {
+                case .running:
+                    _ = stopColimaNow()
+                case .stopped:
+                    log("skip  colima not running")
+                case .unknown(let why):
+                    log("warn  could not determine colima state: \(why); trying to stop it")
+                    _ = stopColimaNow()
+                case .notInstalled:
+                    log("warn  colima not installed; skipping VM stop")
+                }
             }
             let after = sampler.freeMemoryPercent()
             let finalState = GameState(on: true, since: since, pausedJobs: pausedJobs,

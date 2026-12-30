@@ -177,6 +177,22 @@ public struct JobInfo: Equatable, Identifiable, Sendable {
     }
 }
 
+/// Three-state status for files the CLI reports on: missing vs readable vs corrupt/IO error.
+public enum StatusLoadState: Equatable, Sendable {
+    case ok
+    case missing
+    case corrupt
+    case unreadable(String)
+}
+
+/// Three-state colima status: installed+stopped is distinguishable from "could not determine".
+public enum ColimaState: Equatable, Sendable {
+    case notInstalled
+    case running
+    case stopped
+    case unknown(String)
+}
+
 public struct StatusReport: Equatable, Sendable {
     public var state: GameState?
     public var pending: Int
@@ -184,14 +200,31 @@ public struct StatusReport: Equatable, Sendable {
     public var jobs: [JobInfo]
     public var protectedIds: Set<String>
     public var protectedNames: Set<String>
+    public var stateStatus: StatusLoadState
+    public var queueStatus: StatusLoadState
+    public var colimaState: ColimaState
+    public var colimaPending: Bool
+    public var gatewayPending: Bool
     public init(state: GameState?, pending: Int, workerRunning: Bool, jobs: [JobInfo],
-                protectedIds: Set<String>, protectedNames: Set<String>) {
+                protectedIds: Set<String>, protectedNames: Set<String>,
+                stateStatus: StatusLoadState = .missing, queueStatus: StatusLoadState = .missing,
+                colimaState: ColimaState = .notInstalled, colimaPending: Bool = false,
+                gatewayPending: Bool = false) {
         self.state = state
         self.pending = pending
         self.workerRunning = workerRunning
         self.jobs = jobs
         self.protectedIds = protectedIds
         self.protectedNames = protectedNames
+        self.stateStatus = stateStatus
+        self.queueStatus = queueStatus
+        self.colimaState = colimaState
+        self.colimaPending = colimaPending
+        self.gatewayPending = gatewayPending
+    }
+    /// True when anything (jobs, colima, Hermes gateway) still needs restoring.
+    public var hasPendingWork: Bool {
+        pending > 0 || colimaPending || gatewayPending
     }
 }
 

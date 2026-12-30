@@ -188,6 +188,26 @@ enum ProcessRunner {
         guard let bin = env.colimaBin else { return nil }
         return runAndWait(bin, args: ["status"], env: env, timeout: 30).status
     }
+    /// Three-state colima probe. A timeout (124), missing/not-executable binary (127) or any
+    /// unexpected failure is `unknown`, never `stopped`.
+    static func colimaState(_ env: HermesEnv) -> ColimaState {
+        guard let bin = env.colimaBin else { return .notInstalled }
+        let result = runAndWait(bin, args: ["status"], env: env, timeout: 30)
+        switch result.status {
+        case 0:
+            return .running
+        case 1:
+            return .stopped
+        case 124:
+            return .unknown("colima status timed out")
+        case 127:
+            return .unknown("colima binary not found or not executable: \(bin)")
+        default:
+            let detail = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .unknown(detail.isEmpty ? "colima status failed (status \(result.status))"
+                            : "colima status failed (status \(result.status)): \(detail.prefix(120))")
+        }
+    }
     static func colimaStop(_ env: HermesEnv) -> Bool {
         guard let bin = env.colimaBin else { return false }
         return runAndWait(bin, args: ["stop"], env: env, timeout: 90).status == 0

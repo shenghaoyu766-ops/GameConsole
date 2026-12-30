@@ -107,40 +107,77 @@ public enum CLI {
         let env = engine.env
         let report = engine.status()
         let metrics = Sampler().sampleSystem()
-        if let state = report.state, state.on {
-            out("mode: game mode ON since \(state.since)")
-            for paused in state.pausedJobs {
-                out("  paused: \(paused.name) (\(paused.id))")
+        let result = buildStatusLines(report: report, env: env, metrics: metrics)
+        for line in result.lines { out(line) }
+        return result.hasUnknown ? 1 : 0
+    }
+    /// Builds the status output. Returns `hasUnknown = true` when a critical piece of state
+    /// (state file, restore queue, colima) could not be determined, so the CLI exits non-zero.
+    static func buildStatusLines(report: StatusReport, env: HermesEnv,
+                                 metrics: SystemMetrics) -> (lines: [String], hasUnknown: Bool) {
+        var lines: [String] = []
+        var hasUnknown = false
+        switch report.stateStatus {
+        case .ok:
+            if let state = report.state, state.on {
+                lines.append("mode: game mode ON since \(state.since)")
+                for paused in state.pausedJobs {
+                    lines.append("  paused: \(paused.name) (\(paused.id))")
+                }
+                if state.gatewaySuspended {
+                    lines.append("Hermes gateway: suspended (launchd)")
+                }
+            } else {
+                lines.append("mode: normal")
             }
-            if state.gatewaySuspended {
-                out("Hermes gateway: suspended (launchd)")
-            }
-        } else {
-            out("mode: normal")
+        case .missing:
+            lines.append("mode: normal")
+        case .corrupt:
+            lines.append("mode: unknown (state file is corrupt: \(env.stateFile.path))")
+            hasUnknown = true
+        case .unreadable(let why):
+            lines.append("mode: unknown (could not read state file \(env.stateFile.path): \(why))")
+            hasUnknown = true
         }
         if metrics.llama.isEmpty {
-            out("loaded models: none")
+            lines.append("loaded models: none")
         } else {
-            out("loaded models: \(metrics.llama.count) local model runner(s)")
+            lines.append("loaded models: \(metrics.llama.count) local model runner(s)")
         }
-        if env.colimaBin == nil {
-            out("colima: not installed")
-        } else if ProcessRunner.colimaStatus(env) == 0 {
-            out("colima: running")
-        } else {
-            out("colima: stopped")
+        switch report.colimaState {
+        case .notInstalled:
+            lines.append("colima: not installed")
+        case .running:
+            lines.append("colima: running")
+        case .stopped:
+            lines.append("colima: stopped")
+        case .unknown(let why):
+            lines.append("colima: unknown (\(why))")
+            hasUnknown = true
         }
-        if FileManager.default.fileExists(atPath: env.queueFile.path) {
+        switch report.queueStatus {
+        case .missing:
+            lines.append("restore queue: none")
+        case .corrupt:
+            lines.append("restore queue: corrupt (\(env.queueFile.path))")
+            hasUnknown = true
+        case .unreadable(let why):
+            lines.append("restore queue: unreadable (\(why))")
+            hasUnknown = true
+        case .ok:
+            var parts: [String] = []
+            parts.append(report.pending > 0 ? "\(report.pending) pending" : "0 jobs pending")
+            if report.colimaPending { parts.append("colima restore pending") }
+            if report.gatewayPending { parts.append("Hermes gateway restore pending") }
+            let detail = parts.joined(separator: ", ")
             if report.workerRunning {
-                out("restore queue: \(report.pending) pending (worker running)")
+                lines.append("restore queue: \(detail) (worker running)")
             } else {
-                out("restore queue: \(report.pending) pending (worker NOT running — use: game-mode off --now)")
+                lines.append("restore queue: \(detail) (worker NOT running — use: game-mode off --now)")
             }
-        } else {
-            out("restore queue: none")
         }
-        out("free memory: \(metrics.freeMemPct.map { "\($0)%" } ?? "unknown")")
-        return 0
+        lines.append("free memory: \(metrics.freeMemPct.map { "\($0)%" } ?? "unknown")")
+        return (lines, hasUnknown)
     }
     static func out(_ line: String) {
         print(line)

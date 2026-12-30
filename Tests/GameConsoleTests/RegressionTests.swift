@@ -603,4 +603,39 @@ final class RegressionTests: GameConsoleTestCase {
         XCTAssertTrue(result.output.contains("skip  Alpha (already active)"), result.output)
         XCTAssertNil(JobStore.loadQueue(fixture.env))
     }
+
+    func testOffWithCorruptJobsStillRestoresColimaOnlyState() throws {
+        let fixture = try makeFixture(colima: true, colimaRunning: false)
+        var s = ConsoleSettings()
+        s.pauseCron = false
+        s.unloadModels = false
+        s.stopColima = true
+        s.quitAgentApps = false
+        s.staggeredRestore = false
+        XCTAssertTrue(SettingsStore.save(fixture.env, s))
+        try "not json".write(to: fixture.env.jobsFile, atomically: true, encoding: .utf8)
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(
+            on: true, since: "s", pausedJobs: [], colimaStopped: true)))
+        let off = fixture.engine.turnOff(now: true)
+        XCTAssertTrue(off.ok, off.output)
+        XCTAssertTrue(fixture.waitUntil(timeout: 3) {
+            FileManager.default.fileExists(atPath: fixture.colimaRunningFile.path)
+        }, "colima must be started even when jobs.json is corrupt: \(off.output)")
+        XCTAssertNil(JobStore.loadState(fixture.env))
+        XCTAssertNil(JobStore.loadQueue(fixture.env))
+    }
+
+    func testFlushWithCorruptJobsStillRestoresHookOnlyQueue() throws {
+        let fixture = try makeFixture(colima: false)
+        let hookLog = try writeHookProvider(fixture)
+        try "not json".write(to: fixture.env.jobsFile, atomically: true, encoding: .utf8)
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(version: 2, started: now, lastTick: now, colimaPending: false,
+                                        pending: [QueueJob(id: "provider:demo", name: "Demo Agent", order: 0,
+                                                           due: now - 5, attempts: 0)]))
+        let result = fixture.engine.resumeQueueNow()
+        XCTAssertTrue(result.ok, result.output)
+        XCTAssertTrue(fixture.readText(hookLog).contains("resume"), fixture.readText(hookLog))
+        XCTAssertNil(JobStore.loadQueue(fixture.env))
+    }
 }

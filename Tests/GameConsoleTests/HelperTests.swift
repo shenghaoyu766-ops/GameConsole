@@ -471,4 +471,145 @@ final class HelperTests: GameConsoleTestCase {
         XCTAssertEqual(ProcessTable.path(of: pid), "/bin/sleep",
                        "fixture process should have exec'd into the unrelated binary")
     }
+
+    // MARK: P2: status precision, pending services and exit codes
+
+    private func writeFakeColima(_ fixture: TestFixture, body: String) throws -> String {
+        let path = fixture.root.appendingPathComponent("colima-script-\(UUID().uuidString.prefix(6))").path
+        try body.write(toFile: path, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+        return path
+    }
+
+    func testStatusReportsColimaOnlyAndMixedPendingWork() throws {
+        let fixture = try makeFixture(colima: false)
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(version: 2, started: now, lastTick: now, colimaPending: true,
+                                        pending: []))
+        var report = fixture.engine.status()
+        XCTAssertEqual(report.pending, 0)
+        XCTAssertTrue(report.colimaPending)
+        XCTAssertFalse(report.gatewayPending)
+        XCTAssertTrue(report.hasPendingWork)
+        var built = CLI.buildStatusLines(report: report, env: fixture.env, metrics: SystemMetrics(freeMemPct: 50))
+        XCTAssertTrue(built.lines.contains { $0.contains("0 jobs pending") && $0.contains("colima restore pending") },
+                      built.lines.joined(separator: "\n"))
+
+        fixture.writeQueue(RestoreQueue(version: 2, started: now, lastTick: now, colimaPending: true,
+                                        pending: [
+                                            QueueJob(id: "a", name: "Alpha", order: 0, due: now + 60, attempts: 0),
+                                            QueueJob(id: "b", name: "Beta", order: 1, due: now + 60, attempts: 0),
+                                        ], gatewayPending: true))
+        report = fixture.engine.status()
+        XCTAssertEqual(report.pending, 2)
+        XCTAssertTrue(report.colimaPending)
+        XCTAssertTrue(report.gatewayPending)
+        XCTAssertTrue(report.hasPendingWork)
+        built = CLI.buildStatusLines(report: report, env: fixture.env, metrics: SystemMetrics(freeMemPct: 50))
+        let queueLine = built.lines.first { $0.hasPrefix("restore queue:") } ?? ""
+        XCTAssertTrue(queueLine.contains("2 pending"), queueLine)
+        XCTAssertTrue(queueLine.contains("colima restore pending"), queueLine)
+        XCTAssertTrue(queueLine.contains("Hermes gateway restore pending"), queueLine)
+        XCTAssertFalse(built.hasUnknown)
+    }
+
+    func testStatusDiagnosesCorruptStateAndQueueAndCLIExitsNonZero() throws {
+        let fixture = try makeFixture(colima: true, colimaRunning: false)
+        let oldHome = ProcessInfo.processInfo.environment["HERMES_HOME"]
+        let oldColima = ProcessInfo.processInfo.environment["GAMECONSOLE_COLIMA_BIN"]
+        setTestEnv("HERMES_HOME", fixture.home.path)
+        setTestEnv("GAMECONSOLE_COLIMA_BIN", try XCTUnwrap(fixture.colimaPath))
+        setTestEnv("HERMES_BIN", fixture.hermesPath)
+        defer {
+            setTestEnv("HERMES_HOME", oldHome)
+            setTestEnv("GAMECONSOLE_COLIMA_BIN", oldColima)
+            setTestEnv("HERMES_BIN", nil)
+        }
+        try "garbage".write(to: fixture.env.stateFile, atomically: true, encoding: .utf8)
+        try "garbage".write(to: fixture.env.queueFile, atomically: true, encoding: .utf8)
+        let report = fixture.engine.status()
+        XCTAssertEqual(report.stateStatus, .corrupt)
+        XCTAssertEqual(report.queueStatus, .corrupt)
+        XCTAssertNil(report.state)
+        XCTAssertEqual(report.colimaState, .stopped)
+        let built = CLI.buildStatusLines(report: report, env: fixture.env, metrics: SystemMetrics(freeMemPct: 50))
+        XCTAssertTrue(built.hasUnknown)
+        XCTAssertFalse(built.lines.contains { $0.hasPrefix("mode: normal") },
+                       "corrupt state must not be reported as normal: \(built.lines)")
+        XCTAssertTrue(built.lines.contains { $0.contains("mode: unknown") && $0.contains("corrupt") }, built.lines.joined(separator: "\n"))
+        XCTAssertTrue(built.lines.contains { $0.contains("restore queue: corrupt") }, built.lines.joined(separator: "\n"))
+        XCTAssertEqual(CLI.runStatus(), 1, "corrupt state/queue must exit non-zero")
+    }
+
+    func testStatusColimaTimeoutAndInvalidBinaryAreUnknownAndExitNonZero() throws {
+        let fixture = try makeFixture(colima: true, colimaRunning: false)
+        let oldHome = ProcessInfo.processInfo.environment["HERMES_HOME"]
+        let oldColima = ProcessInfo.processInfo.environment["GAMECONSOLE_COLIMA_BIN"]
+        setTestEnv("HERMES_HOME", fixture.home.path)
+        setTestEnv("HERMES_BIN", fixture.hermesPath)
+        defer {
+            setTestEnv("HERMES_HOME", oldHome)
+            setTestEnv("GAMECONSOLE_COLIMA_BIN", oldColima)
+            setTestEnv("HERMES_BIN", nil)
+        }
+        // 124 timeout status -> unknown, never "stopped".
+        let timeoutColima = try writeFakeColima(fixture, body: "#!/bin/sh\nexit 124\n")
+        let envTimeout = HermesEnv(hermesHome: fixture.home, hermesBin: fixture.hermesPath, colimaBin: timeoutColima)
+        let timeoutReport = GameEngine(env: envTimeout, selfExecutable: fixture.selfPath).status()
+        guard case .unknown(let why) = timeoutReport.colimaState else {
+            XCTFail("124 must be unknown, got \(timeoutReport.colimaState)")
+            return
+        }
+        XCTAssertTrue(why.contains("timed out"), why)
+        let builtTimeout = CLI.buildStatusLines(report: timeoutReport, env: envTimeout, metrics: SystemMetrics(freeMemPct: 50))
+        XCTAssertTrue(builtTimeout.hasUnknown)
+        XCTAssertTrue(builtTimeout.lines.contains { $0.contains("colima: unknown") }, builtTimeout.lines.joined(separator: "\n"))
+        setTestEnv("GAMECONSOLE_COLIMA_BIN", timeoutColima)
+        XCTAssertEqual(CLI.runStatus(), 1, "colima timeout must exit non-zero")
+
+        // 127 not executable / missing -> unknown.
+        let missing = fixture.root.appendingPathComponent("missing-colima").path
+        let envMissing = HermesEnv(hermesHome: fixture.home, hermesBin: fixture.hermesPath, colimaBin: missing)
+        let missingReport = GameEngine(env: envMissing, selfExecutable: fixture.selfPath).status()
+        guard case .unknown(let missingWhy) = missingReport.colimaState else {
+            XCTFail("127 must be unknown, got \(missingReport.colimaState)")
+            return
+        }
+        XCTAssertTrue(missingWhy.contains("not found or not executable"), missingWhy)
+        setTestEnv("GAMECONSOLE_COLIMA_BIN", missing)
+        XCTAssertEqual(CLI.runStatus(), 1, "missing colima binary must exit non-zero")
+
+        // Normal: colima not installed is known and exits 0 with missing state/queue.
+        let envNone = HermesEnv(hermesHome: fixture.home, hermesBin: fixture.hermesPath, colimaBin: nil)
+        let normalReport = GameEngine(env: envNone, selfExecutable: fixture.selfPath).status()
+        XCTAssertEqual(normalReport.colimaState, .notInstalled)
+        let builtNormal = CLI.buildStatusLines(report: normalReport, env: envNone, metrics: SystemMetrics(freeMemPct: 50))
+        XCTAssertFalse(builtNormal.hasUnknown)
+        XCTAssertTrue(builtNormal.lines.contains("colima: not installed"), builtNormal.lines.joined(separator: "\n"))
+        XCTAssertTrue(builtNormal.lines.contains("mode: normal"))
+        setTestEnv("GAMECONSOLE_COLIMA_BIN", missing)
+        XCTAssertEqual(CLI.runStatus(), 1)
+    }
+
+    func testTurnOnWithColimaStatusUnknownDoesNotClaimNotRunning() throws {
+        let fixture = try makeFixture(colima: true, colimaRunning: false)
+        try fixture.writeJobs([])
+        let script = try writeFakeColima(fixture, body: """
+        #!/bin/sh
+        case "${1:-status}" in
+          status) exit 124 ;;
+          stop) echo stop >> "$HERMES_HOME/fake-colima.log"; exit 1 ;;
+          *) exit 2 ;;
+        esac
+        """)
+        let env = HermesEnv(hermesHome: fixture.home, hermesBin: fixture.hermesPath, colimaBin: script)
+        let result = GameEngine(env: env, selfExecutable: fixture.selfPath).turnOn()
+        XCTAssertTrue(result.ok, result.output)
+        XCTAssertTrue(result.output.contains("could not determine colima state"), result.output)
+        XCTAssertFalse(result.output.contains("skip  colima not running"), result.output)
+        XCTAssertTrue(result.output.contains("colima stop failed"), result.output)
+        let state = try XCTUnwrap(JobStore.loadState(env))
+        XCTAssertFalse(state.colimaStopped, "unknown colima status must not be recorded as stopped")
+        XCTAssertTrue(fixture.waitUntil(timeout: 2) { fixture.colimaLogText.contains("stop") })
+    }
 }
