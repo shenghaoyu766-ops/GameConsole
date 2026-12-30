@@ -125,6 +125,10 @@ final class DashboardModel: ObservableObject {
         started = true
         apply(status: engine.status())
         _ = engine.rearmRestoreWorkerIfNeeded()
+        if !engine.rearmGuardIfNeeded() {
+            actionOutput = loc("守护进程未能自动启动，请运行 game-mode on 重新启用。",
+                               "Guard could not be restarted automatically; run `game-mode on` to re-arm.")
+        }
         updateMenuAppearance()
         if modeObserver == nil {
             modeObserver = DistributedNotificationCenter.default().addObserver(

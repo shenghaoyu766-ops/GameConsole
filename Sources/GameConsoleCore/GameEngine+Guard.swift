@@ -86,6 +86,23 @@ extension GameEngine {
             return false
         }
         if !freshState.on { return rollbackPendingAndExit() }
+        let stateGuardEnabled = freshState.guardEnabled ?? true
+        if guardSessionID == nil {
+            guardSessionID = freshState.sessionId
+            guardEntryGuardEnabled = stateGuardEnabled
+        } else if guardSessionID != freshState.sessionId {
+            // A new `on` session started while this guard was alive (possibly skipping a
+            // previous off). Honour the new session's recorded choice, not the current prefs.
+            if !stateGuardEnabled {
+                // The new session opted out of cron guarding: roll back our own pending jobs and
+                // exit without pausing anything in the new session. Keep the old session id so
+                // rollbackPendingAndExit still recognizes the session change.
+                return rollbackPendingAndExit()
+            }
+            guardSessionID = freshState.sessionId
+            guardEntryGuardEnabled = stateGuardEnabled
+        }
+        if guardEntryGuardEnabled == false { return true }
         var lines: [String] = []
         // Hermes is optional: a missing jobs.json means there is no cron integration to guard.
         if fm.fileExists(atPath: env.jobsFile.path) {
@@ -156,12 +173,34 @@ extension GameEngine {
     /// hand the jobs to the restore queue; if even that fails keep them pending and retry (false).
     private func rollbackPendingAndExit() -> Bool {
         if let state = JobStore.loadState(env), state.on {
+            let stateGuardEnabled = state.guardEnabled ?? true
+            let sessionChanged = guardSessionID != nil && state.sessionId != guardSessionID
+            if sessionChanged && !stateGuardEnabled {
+                // New session disabled the guard: resume our own pending jobs (if they are still
+                // disabled) and exit, never merging them into the new session's state.
+                guardSessionID = state.sessionId
+                guardEntryGuardEnabled = false
+                return resumePendingAndExit()
+            }
+            if guardSessionID == nil || sessionChanged {
+                guardSessionID = state.sessionId
+                guardEntryGuardEnabled = stateGuardEnabled
+            }
+            if guardEntryGuardEnabled == false {
+                // This session was entered with cron guarding disabled: nothing to guard.
+                return true
+            }
             // A new `on` started while we were waiting: keep guarding and merge instead of exiting.
             var lines: [String] = []
             _ = mergeGuardPending(into: state, lines: &lines)
             if !lines.isEmpty { appendAction(lines) }
             return false
         }
+        return resumePendingAndExit()
+    }
+    /// Resume guard-pending jobs that are still disabled and exit (or keep them pending for a
+    /// retry when the resume queue cannot be written).
+    private func resumePendingAndExit() -> Bool {
         guard !guardPendingJobs.isEmpty else { return true }
         var lines: [String] = []
         let pending = guardPendingJobs

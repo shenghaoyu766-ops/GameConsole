@@ -7,6 +7,10 @@ public final class GameEngine {
     /// Jobs paused by the guard that are not yet recorded in the state file (retried across
     /// lock contention / write failures instead of being dropped).
     var guardPendingJobs: [PausedJob] = []
+    /// Session captured by a guard instance (state.sessionId / persisted guardEnabled) so a new
+    /// `on` session's choice is honoured instead of the current preference.
+    var guardSessionID: String?
+    var guardEntryGuardEnabled: Bool?
     /// Test-only hook invoked right before flush/turnOn stop the restore worker (lets tests
     /// simulate in-flight worker progress between the pre-read and the stop).
     static var testBeforeStopWorker: (() -> Void)?
@@ -58,6 +62,24 @@ public final class GameEngine {
               !workerRunning() else { return false }
         return ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env) > 0
     }
+    /// Called at app launch: if a persisted game-mode session was entered with the cron guard
+    /// enabled and the guard is no longer running (e.g. after a reboot), start it again. Uses
+    /// the session's recorded choice, never the current preference. Returns false on failure.
+    @discardableResult
+    public func rearmGuardIfNeeded() -> Bool {
+        let fm = FileManager.default
+        guard let state = JobStore.loadState(env), state.on else { return true }
+        let entryGuardEnabled = state.guardEnabled ?? true
+        guard entryGuardEnabled, fm.fileExists(atPath: env.jobsFile.path) else { return true }
+        if guardRunning() { return true }
+        let pid = ProcessRunner.spawnDetached(selfExecutable, args: ["--guard"], env: env)
+        guard pid > 0 else {
+            appendAction(["error  guard is not running and could not be started; run \"game-mode on\" to re-arm"])
+            return false
+        }
+        appendAction(["guard was not running after restart; re-armed"])
+        return true
+    }
     // MARK: - Worker spawn
     enum WorkerSpawnResult: Equatable {
         /// The worker process could not be created (invalid executable, spawn failure).
@@ -99,12 +121,19 @@ public final class GameEngine {
             if stateExistsBefore {
                 if let existing = JobStore.loadState(env), existing.on {
                     var out = ["game mode is already on (state: \(env.stateFile.path)). run \"game-mode off\" first."]
-                    if !guardRunning(), settings.pauseCron, fm.fileExists(atPath: env.jobsFile.path) {
+                    // Re-arm only when the session was entered with the cron guard enabled:
+                    // flipping the preference later must not add a guard to an old session.
+                    let entryGuardEnabled = existing.guardEnabled ?? settings.pauseCron
+                    if !guardRunning(), entryGuardEnabled, fm.fileExists(atPath: env.jobsFile.path) {
                         if dryRun {
                             out.append("plan  re-arm guard")
                         } else {
                             let pid = ProcessRunner.spawnDetached(selfExecutable, args: ["--guard"], env: env)
-                            out.append(pid > 0 ? "guard was not running; re-armed" : "warn  guard was not running and could not be started")
+                            out.append(pid > 0 ? "guard was not running; re-armed" : "error  guard was not running and could not be started")
+                            if pid <= 0 {
+                                appendAction(["error  guard was not running and could not be started"])
+                                return ActionResult(ok: false, output: out.joined(separator: "\n"))
+                            }
                         }
                     }
                     return ActionResult(ok: true, output: out.joined(separator: "\n"))
@@ -297,7 +326,9 @@ public final class GameEngine {
             let since = nowISO()
             var current = GameState(on: true, since: since, pausedJobs: dedupePaused(adopted),
                                     colimaStopped: adoptedColimaPending, freeBefore: before, freeAfter: nil,
-                                    gatewaySuspended: adoptedGatewayPending)
+                                    gatewaySuspended: adoptedGatewayPending,
+                                    guardEnabled: settings.pauseCron,
+                                    sessionId: UUID().uuidString)
             // Persist state BEFORE touching any job: an interruption while pausing (Ctrl-C,
             // crash, power loss) still leaves every adopted obligation recorded and restorable.
             progress?(.writingState)
@@ -479,7 +510,9 @@ public final class GameEngine {
             let after = sampler.freeMemoryPercent()
             let finalState = GameState(on: true, since: since, pausedJobs: pausedJobs,
                                        colimaStopped: colimaStopped, freeBefore: before, freeAfter: after,
-                                       gatewaySuspended: gatewaySuspended)
+                                       gatewaySuspended: gatewaySuspended,
+                                       guardEnabled: current.guardEnabled,
+                                       sessionId: current.sessionId)
             if !JobStore.saveState(env, finalState) {
                 log("warn  could not update state after the model/colima step")
             }

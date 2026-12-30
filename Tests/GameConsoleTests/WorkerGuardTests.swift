@@ -735,4 +735,130 @@ final class WorkerGuardTests: GameConsoleTestCase {
         XCTAssertNil(JobStore.loadQueue(fixture.env))
         XCTAssertTrue(fixture.waitUntil(timeout: 3) { !worker.isRunning })
     }
+
+    // MARK: P2: guard session choice + restart rearm
+
+    func testOldGuardHonorsNewSessionChoiceAndDoesNotPauseRestoredJobs() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha", enabled: false, state: "paused")])
+        let engine = fixture.engine
+        // Session 1: guard captured with cron guarding enabled.
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(
+            on: true, since: "s1", guardEnabled: true, sessionId: "session-1")))
+        XCTAssertFalse(engine.guardSyncOnce())
+        XCTAssertEqual(engine.guardSessionID, "session-1")
+
+        // Intermediate off + new on with cron disabled: job a was restored and is enabled.
+        try fixture.setJobEnabled(id: "a", enabled: true, state: "scheduled")
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(
+            on: true, since: "s2", guardEnabled: false, sessionId: "session-2")))
+        XCTAssertTrue(engine.guardSyncOnce(), "old guard must exit when the new session disabled cron guarding")
+        XCTAssertFalse(fixture.calls.contains("cron pause a"),
+                       "old guard must not pause jobs under a disabled-guard session: \(fixture.calls)")
+        XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, true)
+    }
+
+    func testOldGuardRollsBackPendingJobsWhenNewSessionDisabledGuard() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha", enabled: false, state: "paused")])
+        let engine = fixture.engine
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(
+            on: true, since: "s1", guardEnabled: true, sessionId: "session-1")))
+        XCTAssertFalse(engine.guardSyncOnce())
+        engine.guardPendingJobs = [PausedJob(id: "a", name: "Alpha")]
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(
+            on: true, since: "s2", guardEnabled: false, sessionId: "session-2")))
+        XCTAssertTrue(engine.guardSyncOnce())
+        XCTAssertTrue(fixture.calls.contains("cron resume a"), "pending job of the old session must be restored: \(fixture.calls)")
+        XCTAssertEqual(JobStore.loadState(fixture.env)?.pausedJobs ?? [], [])
+    }
+
+    func testGuardChoiceTogglesAcrossSessions() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha", enabled: false, state: "paused", pausedAt: "2026-01-01T00:00:00+08:00")])
+        // Session 1 enabled, session 2 disabled, session 3 enabled again (old guard skips off).
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(
+            on: true, since: "s1", guardEnabled: true, sessionId: "s1")))
+        let guard1 = fixture.engine
+        XCTAssertFalse(guard1.guardSyncOnce())
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(
+            on: true, since: "s2", guardEnabled: false, sessionId: "s2")))
+        XCTAssertTrue(guard1.guardSyncOnce(), "old guard exits on disabled new session")
+
+        let guard2 = fixture.engine
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(
+            on: true, since: "s2", guardEnabled: false, sessionId: "s2")))
+        XCTAssertTrue(guard2.guardSyncOnce(), "a guard for a disabled session must not stay alive")
+        XCTAssertEqual(guard2.guardSessionID, "s2")
+        XCTAssertFalse(fixture.calls.contains("cron pause a"))
+
+        // Session 3 enabled again: a guard for it pauses newly enabled jobs.
+        try fixture.setJobEnabled(id: "a", enabled: true, state: "scheduled")
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(
+            on: true, since: "s3", guardEnabled: true, sessionId: "s3")))
+        let guard3 = fixture.engine
+        XCTAssertFalse(guard3.guardSyncOnce())
+        XCTAssertTrue(fixture.calls.contains("cron pause a"), fixture.calls)
+        XCTAssertEqual(JobStore.loadState(fixture.env)?.pausedJobs.map { $0.id }, ["a"])
+    }
+
+    func testTurnOnAlreadyOnDoesNotReArmGuardForSessionThatDisabledCron() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha", enabled: false, state: "paused")])
+        savePauseCronEnabled(fixture)
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(
+            on: true, since: "s", guardEnabled: false, sessionId: "s-disabled")))
+        let engine = fixture.engine
+        let on = engine.turnOn()
+        XCTAssertTrue(on.ok, on.output)
+        XCTAssertTrue(on.output.contains("game mode is already on"), on.output)
+        Thread.sleep(forTimeInterval: 0.15)
+        XCTAssertFalse(fixture.selfLogText.contains("--guard"),
+                       "current preference must not add a guard to an old disabled session")
+        XCTAssertTrue(engine.rearmGuardIfNeeded())
+        Thread.sleep(forTimeInterval: 0.15)
+        XCTAssertFalse(fixture.selfLogText.contains("--guard"))
+    }
+
+    private func savePauseCronEnabled(_ fixture: TestFixture, pauseCron: Bool = true) {
+        var s = ConsoleSettings()
+        s.pauseCron = pauseCron
+        s.unloadModels = false
+        s.stopColima = false
+        XCTAssertTrue(SettingsStore.save(fixture.env, s))
+    }
+
+    func testRearmGuardIfNeededAfterRestartAndFailure() throws {
+        // Normal re-arm: state still on with guard enabled and no guard process running.
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha", enabled: false, state: "paused")])
+        savePauseCronEnabled(fixture)
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(
+            on: true, since: "s", guardEnabled: true, sessionId: "restart-session")))
+        let engine = fixture.engine
+        XCTAssertTrue(engine.rearmGuardIfNeeded())
+        XCTAssertTrue(fixture.waitUntil(timeout: 2) { fixture.selfLogText.contains("--guard") },
+                      "restart must re-arm the guard for an enabled session: \(fixture.selfLogText)")
+
+        // Failure must be reported (not ok) and leave the state intact.
+        let missing = fixture.root.appendingPathComponent("no-such-self").path
+        let broken = GameEngine(env: fixture.env, selfExecutable: missing)
+        XCTAssertFalse(broken.rearmGuardIfNeeded(), "failed guard restart must not report success")
+        XCTAssertNotNil(JobStore.loadState(fixture.env))
+        XCTAssertTrue(fixture.actionLogText.contains("guard is not running and could not be started"),
+                      fixture.actionLogText)
+
+        // The persisted session disabled cron: never re-arm, even if current preferences enable it.
+        let second = try makeFixture(colima: false)
+        try second.writeJobs([jobFixture("a", "Alpha", enabled: false, state: "paused")])
+        savePauseCronEnabled(second, pauseCron: true)
+        XCTAssertTrue(JobStore.saveState(second.env, GameState(
+            on: true, since: "s", guardEnabled: false, sessionId: "disabled-session")))
+        XCTAssertTrue(second.engine.rearmGuardIfNeeded())
+        let again = second.engine.turnOn()
+        XCTAssertTrue(again.ok, again.output)
+        Thread.sleep(forTimeInterval: 0.15)
+        XCTAssertFalse(second.selfLogText.contains("--guard"), second.selfLogText)
+    }
+
 }

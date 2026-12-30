@@ -126,9 +126,14 @@ public struct GameState: Equatable, Sendable {
     public var freeBefore: Int?
     public var freeAfter: Int?
     public var gatewaySuspended: Bool
+    /// Cron-guard choice recorded when game mode was entered. `nil` only for legacy state files.
+    public var guardEnabled: Bool?
+    /// Unique id of the game-mode session; lets an old guard recognize a new `on` session.
+    public var sessionId: String
     public init(on: Bool = true, since: String = "", pausedJobs: [PausedJob] = [],
                 colimaStopped: Bool = false, freeBefore: Int? = nil, freeAfter: Int? = nil,
-                gatewaySuspended: Bool = false) {
+                gatewaySuspended: Bool = false, guardEnabled: Bool? = nil,
+                sessionId: String = "") {
         self.on = on
         self.since = since
         self.pausedJobs = pausedJobs
@@ -136,6 +141,8 @@ public struct GameState: Equatable, Sendable {
         self.freeBefore = freeBefore
         self.freeAfter = freeAfter
         self.gatewaySuspended = gatewaySuspended
+        self.guardEnabled = guardEnabled
+        self.sessionId = sessionId
     }
 }
 

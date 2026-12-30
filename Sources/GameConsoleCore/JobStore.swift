@@ -141,6 +141,8 @@ enum JobStore {
         ]
         if let before = state.freeBefore { obj["free_before"] = before }
         if let after = state.freeAfter { obj["free_after"] = after }
+        if let guardEnabled = state.guardEnabled { obj["guard_enabled"] = guardEnabled }
+        if !state.sessionId.isEmpty { obj["session_id"] = state.sessionId }
         return try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
     }
     /// Decodes both the v2 format and the legacy v0.2.3 shape (extra keys ignored).
@@ -161,6 +163,8 @@ enum JobStore {
                 paused.append(PausedJob(id: id, name: name))
             }
         }
+        if let rawGuard = obj["guard_enabled"], !(rawGuard is Bool) { return nil }
+        if let rawSession = obj["session_id"], !(rawSession is String) { return nil }
         return GameState(
             on: on,
             since: (obj["since"] as? String) ?? "",
@@ -168,7 +172,9 @@ enum JobStore {
             colimaStopped: (obj["colima_stopped"] as? Bool) ?? false,
             freeBefore: intValue(obj["free_before"]),
             freeAfter: intValue(obj["free_after"]),
-            gatewaySuspended: (obj["hermes_gateway_suspended"] as? Bool) ?? false
+            gatewaySuspended: (obj["hermes_gateway_suspended"] as? Bool) ?? false,
+            guardEnabled: obj["guard_enabled"] as? Bool,
+            sessionId: (obj["session_id"] as? String) ?? ""
         )
     }
     static func loadState(_ env: HermesEnv) -> GameState? {
