@@ -1180,6 +1180,35 @@ public final class GameEngine {
         guard ProcessTable.path(of: pid) == expectedPath else { return false }
         return kill(pid, SIGTERM) == 0
     }
+    /// Result of a manual end request: only `.exited` means the process was observed gone.
+    public enum TerminateResult: Equatable, Sendable {
+        case exited
+        case stillRunning
+        case identityMismatch
+        case signalFailed
+    }
+    /// Identity-bound manual termination: verifies the exact pid + path + start time before
+    /// signalling, then observes the process for `observeExit` seconds. A TERM-ignoring process
+    /// is reported as `.stillRunning` (UI shows "request sent"), never as "ended".
+    public static func terminate(pid: Int32, expectedPath: String,
+                                 startSec: UInt64, startUsec: UInt64,
+                                 observeExit: TimeInterval = 0.5) -> TerminateResult {
+        guard pid > 1, pid != getpid(), !expectedPath.isEmpty, startSec > 0 else {
+            return .identityMismatch
+        }
+        let identity = ProcessTable.ProcIdentity(pid: pid, path: expectedPath,
+                                                 startSec: startSec, startUsec: startUsec)
+        guard ProcessTable.matches(identity) else { return .identityMismatch }
+        if kill(pid, SIGTERM) != 0 {
+            return errno == ESRCH ? .identityMismatch : .signalFailed
+        }
+        let deadline = Date().addingTimeInterval(max(0, observeExit))
+        while true {
+            if !ProcessTable.matches(identity) { return .exited }
+            if Date() >= deadline { return .stillRunning }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+    }
     // MARK: - Internal helpers
     func ensureStateDir() {
         ensureDirectory(env.stateDir)
@@ -1361,13 +1390,13 @@ public final class GameEngine {
         let firstPhase = procs.filter { p in
             p.role != .splashEngine || !serverPIDs.contains(p.ppid)
         }
-        for p in firstPhase where ProcessTable.matches(p.id) { kill(p.id.pid, SIGTERM) }
+        for p in firstPhase { ProcessTable.sendSignal(SIGTERM, to: p.id) }
         let termDeadline = Date().addingTimeInterval(2.0)
         while Date() < termDeadline && procs.contains(where: { ProcessTable.matches($0.id) }) {
             Thread.sleep(forTimeInterval: 0.05)
         }
         let survivors = procs.filter { ProcessTable.matches($0.id) }
-        for p in survivors { kill(p.id.pid, SIGKILL) }
+        for p in survivors { ProcessTable.sendSignal(SIGKILL, to: p.id) }
         if !survivors.isEmpty {
             let killDeadline = Date().addingTimeInterval(1.0)
             while Date() < killDeadline && survivors.contains(where: { ProcessTable.matches($0.id) }) {

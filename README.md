@@ -387,9 +387,9 @@ v1.0+ does **all sampling in-process** and spawns nothing while idle:
   report 0) and a light EMA (α = 0.4) keeps values steady; pct and memory always come from the
   same accelerator.
 - Memory: `host_statistics64` (`HOST_VM_INFO64`): the gauge shows **used %** =
-  100 − (free + speculative + inactive) / physical memory; the same available % feeds the CLI/log
-  `free memory` figure. If the first host call fails the gauge shows `—`; a transient later failure
-  keeps the last good value.
+  100 − (free + inactive) / physical memory (`free_count` already includes speculative pages); the
+  same available % feeds the CLI/log `free memory` figure. If the first host call fails the gauge
+  shows `—`; a transient later failure keeps the last good value.
 - Swap: `sysctlbyname("vm.swapusage")`.
 - Processes / local models / colima: `libproc` (`proc_listallpids`, `proc_pidpath`,
   `proc_pid_rusage`, with `mach_timebase_info` conversion — on this host `ri_user_time` is 24 MHz

@@ -6,23 +6,10 @@ struct RunResult {
     let output: String
 }
 
-/// Child-process plumbing: synchronous capture with timeout, and detached posix_spawn helpers.
+/// Child-process plumbing: synchronous capture with timeout/process-group cleanup, and detached
+/// posix_spawn helpers.
 enum ProcessRunner {
-    private final class DataBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var storage = Data()
-        func set(_ data: Data) {
-            lock.lock()
-            storage = data
-            lock.unlock()
-        }
-        func get() -> Data {
-            lock.lock()
-            defer { lock.unlock() }
-            return storage
-        }
-    }
-    /// Reaps detached children so a long-lived app never accumulates zombies.
+    /// Detached children are spawned in their own process group with stdio on /dev/null.
     private final class ChildReaper {
         static let shared = ChildReaper()
         private let queue = DispatchQueue(label: "com.gameconsole.app.reaper")
@@ -43,17 +30,38 @@ enum ProcessRunner {
         }
     }
     // MARK: - Active synchronous children
+    /// A synchronous child is launched as its own process-group leader (pgid == pid) so a timeout
+    /// or cancellation can TERM/KILL the group (including TERM-ignoring descendants) and one
+    /// escaped grandchild can never keep an inherited pipe open forever.
+    private final class SyncChild {
+        let pid: pid_t
+        let pgid: pid_t
+        init(pid: pid_t) {
+            self.pid = pid
+            self.pgid = pid
+        }
+    }
     private static let syncLock = NSLock()
-    private static var activeSync: [Int32: Process] = [:]
-    private static func registerSync(_ process: Process) {
+    private static var activeSync: [Int32: SyncChild] = [:]
+    private static func registerSync(_ child: SyncChild) {
         syncLock.lock()
-        activeSync[process.processIdentifier] = process
+        activeSync[child.pid] = child
         syncLock.unlock()
     }
-    private static func unregisterSync(_ pid: Int32) {
+    private static func unregisterSync(_ child: SyncChild) {
         syncLock.lock()
-        activeSync[pid] = nil
+        if activeSync[child.pid] === child { activeSync[child.pid] = nil }
         syncLock.unlock()
+    }
+    private static func activeSyncChildren() -> [SyncChild] {
+        syncLock.lock()
+        defer { syncLock.unlock() }
+        return Array(activeSync.values)
+    }
+    private static func isActive(_ child: SyncChild) -> Bool {
+        syncLock.lock()
+        defer { syncLock.unlock() }
+        return activeSync[child.pid] === child
     }
     /// pids of synchronous child processes currently running (hooks, hermes, colima, ...).
     static func activeSyncChildPIDs() -> [Int32] {
@@ -61,26 +69,38 @@ enum ProcessRunner {
         defer { syncLock.unlock() }
         return Array(activeSync.keys)
     }
-    /// Cancel every active synchronous child and wait until they are confirmed gone.
-    /// Sends SIGTERM first, escalates to SIGKILL after `grace`, and returns true only when no
-    /// registered child is still running.
+    private static func groupAlive(_ pgid: pid_t) -> Bool {
+        guard pgid > 1 else { return false }
+        if kill(-pgid, 0) == 0 { return true }
+        return errno == EPERM
+    }
+    private static func childGone(_ child: SyncChild) -> Bool {
+        !isActive(child) && !groupAlive(child.pgid)
+    }
+    /// Cancel every active synchronous child (its whole process group) and wait until they are
+    /// confirmed gone. Sends SIGTERM to the group first, escalates to SIGKILL after `grace`, and
+    /// returns true only when no registered child and no member of its group is still alive.
     @discardableResult
     static func cancelActiveSyncChildren(grace: TimeInterval = 1.0) -> Bool {
-        syncLock.lock()
-        let processes = Array(activeSync.values)
-        syncLock.unlock()
-        guard !processes.isEmpty else { return true }
-        for p in processes where p.isRunning { kill(p.processIdentifier, SIGTERM) }
+        let children = activeSyncChildren()
+        guard !children.isEmpty else { return true }
+        for child in children where isActive(child) {
+            kill(-child.pgid, SIGTERM)
+            kill(child.pid, SIGTERM)
+        }
         let termDeadline = Date().addingTimeInterval(grace)
-        while Date() < termDeadline && processes.contains(where: { $0.isRunning }) {
+        while Date() < termDeadline && children.contains(where: { !childGone($0) }) {
             Thread.sleep(forTimeInterval: 0.02)
         }
-        for p in processes where p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        for child in children where !childGone(child) {
+            kill(-child.pgid, SIGKILL)
+            kill(child.pid, SIGKILL)
+        }
         let killDeadline = Date().addingTimeInterval(1.0)
-        while Date() < killDeadline && processes.contains(where: { $0.isRunning }) {
+        while Date() < killDeadline && children.contains(where: { !childGone($0) }) {
             Thread.sleep(forTimeInterval: 0.02)
         }
-        return !processes.contains(where: { $0.isRunning })
+        return children.allSatisfy { childGone($0) }
     }
     /// Resolve a command exactly like availability detection does (`HermesEnv.resolveCommand`):
     /// path-like values expand `~` and must be executable; bare names are searched in PATH only.
@@ -88,53 +108,190 @@ enum ProcessRunner {
     static func resolveExecutable(_ executable: String, pathEnv: String?) -> String? {
         HermesEnv.resolveCommand(executable, pathEnv: pathEnv)
     }
-    /// Run to completion, capturing stdout+stderr (no pipe deadlock), killing on timeout.
+    // MARK: - Bounded synchronous output capture
+    private static let maxSyncOutputBytes = 1 << 20
+    private static let syncTermGrace: TimeInterval = 0.5
+    private static let syncKillGrace: TimeInterval = 0.5
+    private static let syncDrainGrace: TimeInterval = 0.5
+
+    private final class SyncOutput: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        private var stopped = false
+        private let limit: Int
+        init(limit: Int) { self.limit = limit }
+        func requestStop() {
+            lock.lock()
+            stopped = true
+            lock.unlock()
+        }
+        var stopRequested: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return stopped
+        }
+        func append(_ chunk: ArraySlice<UInt8>) {
+            lock.lock()
+            if data.count < limit {
+                data.append(contentsOf: chunk.prefix(limit - data.count))
+            }
+            lock.unlock()
+        }
+        func text() -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return String(decoding: data, as: UTF8.self)
+        }
+    }
+    private static func exitStatus(_ status: Int32) -> Int32 {
+        let signal = status & 0x7f
+        if signal == 0 { return (status >> 8) & 0xff }
+        return 128 + signal
+    }
+    /// Run to completion, capturing stdout+stderr in its own process group. Output is drained on
+    /// a bounded background reader (limit 1 MiB, pipe read end closed on timeout) so inherited
+    /// pipes cannot pin a thread/file descriptor forever. On timeout the whole group gets SIGTERM,
+    /// then SIGKILL after a short grace, and the direct child is reaped with a bounded wait.
     static func runAndWait(_ executable: String, args: [String] = [], env: HermesEnv, timeout: TimeInterval = 60) -> RunResult {
         let childEnv = env.childEnvironment()
         guard let exe = resolveExecutable(executable, pathEnv: childEnv["PATH"]) else {
             return RunResult(status: 127, output: "error: command not found or not executable: \(executable)")
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: exe)
-        process.arguments = args
-        process.environment = childEnv
-        process.standardInput = FileHandle.nullDevice
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        let exitSem = DispatchSemaphore(value: 0)
-        let readSem = DispatchSemaphore(value: 0)
-        let box = DataBox()
-        process.terminationHandler = { _ in exitSem.signal() }
-        do {
-            try process.run()
-        } catch {
-            return RunResult(status: 127, output: "failed to launch \(exe): \(error.localizedDescription)")
+        var fds: [Int32] = [0, 0]
+        guard pipe(&fds) == 0 else {
+            return RunResult(status: 127, output: "failed to create output pipe for \(exe)")
         }
-        let childPID = process.processIdentifier
-        registerSync(process)
-        defer { unregisterSync(childPID) }
-        let reader = pipe.fileHandleForReading
+        let readFD = fds[0]
+        let writeFD = fds[1]
+        var actions: posix_spawn_file_actions_t? = nil
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
+        posix_spawn_file_actions_adddup2(&actions, writeFD, 1)
+        posix_spawn_file_actions_adddup2(&actions, writeFD, 2)
+        posix_spawn_file_actions_addclose(&actions, readFD)
+        if writeFD > 2 { posix_spawn_file_actions_addclose(&actions, writeFD) }
+        var attr: posix_spawnattr_t? = nil
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF))
+        posix_spawnattr_setpgroup(&attr, 0)
+        var defaultSignals = sigset_t()
+        sigemptyset(&defaultSignals)
+        for sig in [SIGPIPE, SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGCHLD] {
+            sigaddset(&defaultSignals, sig)
+        }
+        posix_spawnattr_setsigdefault(&attr, &defaultSignals)
+        let argvStrings = [exe] + args
+        var cArgs: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+        let envStrings = childEnv.map { "\($0.key)=\($0.value)" }
+        var cEnv: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
+        defer {
+            for p in cArgs { free(p) }
+            for p in cEnv { free(p) }
+        }
+        var pid: pid_t = 0
+        let rc = posix_spawn(&pid, exe, &actions, &attr, &cArgs, &cEnv)
+        close(writeFD)
+        guard rc == 0, pid > 0 else {
+            close(readFD)
+            let reason = rc == 0 ? "unknown error" : String(cString: strerror(rc))
+            return RunResult(status: 127, output: "failed to launch \(exe): \(reason)")
+        }
+        let child = SyncChild(pid: pid)
+        registerSync(child)
+        defer { unregisterSync(child) }
+        let output = SyncOutput(limit: maxSyncOutputBytes)
+        let readerDone = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .utility).async {
-            box.set(reader.readDataToEndOfFile())
-            readSem.signal()
+            var buffer = [UInt8](repeating: 0, count: 65536)
+            while true {
+                if output.stopRequested { break }
+                var pfd = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
+                let ready = poll(&pfd, 1, 50)
+                if ready < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                if ready == 0 { continue }
+                if pfd.revents & Int16(POLLIN) != 0 {
+                    let n = read(readFD, &buffer, buffer.count)
+                    if n > 0 {
+                        output.append(buffer[0..<n])
+                        continue
+                    }
+                    if n < 0 && errno == EINTR { continue }
+                    break
+                }
+                if pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0 {
+                    let n = read(readFD, &buffer, buffer.count)
+                    if n > 0 {
+                        output.append(buffer[0..<n])
+                        continue
+                    }
+                    break
+                }
+            }
+            close(readFD)
+            readerDone.signal()
         }
+        var status: Int32 = 0
+        var reaped = false
+        func reapNonBlocking() {
+            guard !reaped else { return }
+            let r = waitpid(pid, &status, WNOHANG)
+            if r == pid { reaped = true }
+            else if r < 0 && errno == ECHILD { reaped = true }
+        }
+        let deadline = Date().addingTimeInterval(max(0, timeout))
         var timedOut = false
-        if exitSem.wait(timeout: .now() + timeout) == .timedOut {
-            timedOut = true
-            process.terminate()
-            if exitSem.wait(timeout: .now() + 2) == .timedOut {
-                kill(process.processIdentifier, SIGKILL)
-                _ = exitSem.wait(timeout: .now() + 1)
+        while true {
+            reapNonBlocking()
+            if reaped { break }
+            if Date() >= deadline {
+                timedOut = true
+                break
+            }
+            usleep(5_000)
+        }
+        if timedOut {
+            // Phase 1: TERM the whole group (leader plus descendants that may hold the pipe).
+            kill(-child.pgid, SIGTERM)
+            kill(child.pid, SIGTERM)
+            let termDeadline = Date().addingTimeInterval(syncTermGrace)
+            while Date() < termDeadline {
+                reapNonBlocking()
+                if reaped && !groupAlive(child.pgid) { break }
+                usleep(10_000)
+            }
+            // Phase 2: KILL the group if the leader or any descendant ignored TERM.
+            if !reaped || groupAlive(child.pgid) {
+                kill(-child.pgid, SIGKILL)
+                kill(child.pid, SIGKILL)
+                let killDeadline = Date().addingTimeInterval(syncKillGrace)
+                while Date() < killDeadline {
+                    reapNonBlocking()
+                    if reaped && !groupAlive(child.pgid) { break }
+                    usleep(10_000)
+                }
+            }
+            reapNonBlocking()
+            if !reaped { ChildReaper.shared.track(pid) }
+            // Close the read end promptly so a surviving writer cannot keep the reader blocked.
+            output.requestStop()
+            _ = readerDone.wait(timeout: .now() + 0.5)
+        } else {
+            // Normal exit: bounded drain window, then stop the reader and close the read end.
+            if readerDone.wait(timeout: .now() + syncDrainGrace) != .success {
+                output.requestStop()
+                _ = readerDone.wait(timeout: .now() + 0.5)
             }
         }
-        process.waitUntilExit()
-        let gotOutput = readSem.wait(timeout: .now() + 3) == .success
-        let output = gotOutput ? (String(data: box.get(), encoding: .utf8) ?? "") : ""
+        let text = output.text()
         if timedOut {
-            return RunResult(status: 124, output: output + "\n(timed out after \(Int(timeout))s)")
+            return RunResult(status: 124, output: text + "\n(timed out after \(Int(timeout))s)")
         }
-        return RunResult(status: process.terminationStatus, output: output)
+        return RunResult(status: exitStatus(status), output: text)
     }
     /// Spawn a child in its own process group with stdio on /dev/null so it survives us.
     @discardableResult
