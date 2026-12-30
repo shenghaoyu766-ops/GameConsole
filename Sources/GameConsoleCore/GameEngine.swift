@@ -73,13 +73,27 @@ public final class GameEngine {
                                        state: "paused", scheduleDisplay: "custom hook"))
             }
         }
+        // Protected hook providers need a panel row too, otherwise the user has no way to
+        // unprotect them (they are not paused, so they never appear in state.pausedJobs).
+        let protectedIdsSet = Set(protect.protectedIds)
+        let protectedNamesSet = Set(protect.protectedNames)
+        for provider in AgentCatalog.load(env).providers where provider.isHook {
+            let id = ProviderHook.jobID(provider.id)
+            let isProtected = protectedIdsSet.contains(id) || protectedNamesSet.contains(provider.name)
+            if isProtected && !allJobs.contains(where: { $0.id == id }) {
+                let paused = state?.pausedJobs.contains(where: { $0.id == id }) ?? false
+                allJobs.append(JobInfo(id: id, name: provider.name, enabled: !paused,
+                                       state: paused ? "paused" : "scheduled",
+                                       scheduleDisplay: "custom hook"))
+            }
+        }
         return StatusReport(
             state: state,
             pending: pending,
             workerRunning: workerRunning(),
             jobs: allJobs,
-            protectedIds: Set(protect.protectedIds),
-            protectedNames: Set(protect.protectedNames),
+            protectedIds: protectedIdsSet,
+            protectedNames: protectedNamesSet,
             stateStatus: stateStatus,
             queueStatus: queueStatus,
             colimaState: ProcessRunner.colimaState(env),
@@ -273,8 +287,12 @@ public final class GameEngine {
                 let dryAdoptedIds = Set(adopted.map { $0.id })
                 let dryTargets = jobs.filter { job in
                     job.enabled
+                        && !ProviderHook.isProviderJob(job.id)
                         && !JobStore.isProtected(job, ids: dryProtectedIds, names: dryProtectedNames)
                         && !dryAdoptedIds.contains(job.id)
+                }
+                for job in jobs where job.enabled && ProviderHook.isProviderJob(job.id) {
+                    log("warn  cron job \(job.name) (\(job.id)) conflicts with provider hook id prefix; skipping cron pause")
                 }
                 log("mode: game mode on (dry run)")
                 log("free memory before: \(beforeStr)")
@@ -394,8 +412,12 @@ public final class GameEngine {
             let protectedIds = Set(protect.protectedIds)
             let protectedNames = Set(protect.protectedNames)
             let adoptedIds = Set(adopted.map { $0.id })
+            for job in jobs where job.enabled && ProviderHook.isProviderJob(job.id) {
+                log("warn  cron job \(job.name) (\(job.id)) conflicts with provider hook id prefix; skipping cron pause")
+            }
             let targets = jobs.filter { job in
                 job.enabled
+                    && !ProviderHook.isProviderJob(job.id)
                     && !JobStore.isProtected(job, ids: protectedIds, names: protectedNames)
                     && !adoptedIds.contains(job.id)
             }
@@ -770,6 +792,15 @@ public final class GameEngine {
                 log("warn  restore worker did not stop; state and queue left untouched")
                 return finish(false)
             }
+            // Put the state file back when the worker cannot be created, so neither the restore
+            // obligations nor the queued work are lost and a retry can pick them up.
+            func restoreStateAfterWorkerSpawnFailure() {
+                if JobStore.saveState(env, state) {
+                    log("warn  state file restored; queue kept for a retry")
+                } else {
+                    log("warn  could not restore state file; queue kept — use: game-mode off --now")
+                }
+            }
             var colimaPending = false
             if state.colimaStopped {
                 if env.colimaBin != nil {
@@ -820,14 +851,18 @@ public final class GameEngine {
                             log("error  restore queue saved but the state file could not be removed: \(env.stateFile.path); try again")
                             return finish(false)
                         }
-                        let workerPID = ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env)
-                        log("warn  \(failed.count) job(s) could not resume now; queued for retry")
-                        if workerPID <= 0 {
-                            log("warn  could not start restore worker; run \"game-mode off --now\" to retry")
+                        let spawn = spawnRestoreWorkerAndConfirm(timeout: 0.4)
+                        switch spawn {
+                        case .failed:
+                            restoreStateAfterWorkerSpawnFailure()
+                            log("error  could not start restore worker; state and queue kept — try again")
+                            return finish(false)
+                        case .started, .ready:
+                            log("warn  \(failed.count) job(s) could not resume now; queued for retry")
+                            log("state cleared")
+                            log("free memory now: \(freeMemoryString())")
+                            return finish(true)
                         }
-                        log("state cleared")
-                        log("free memory now: \(freeMemoryString())")
-                        return finish(true)
                     }
                     log("error  could not write the retry queue; state kept — try again")
                     return finish(false)
@@ -842,16 +877,20 @@ public final class GameEngine {
                             log("error  restore queue saved but the state file could not be removed: \(env.stateFile.path); try again")
                             return finish(false)
                         }
-                        let workerPID = ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env)
+                        let spawn = spawnRestoreWorkerAndConfirm(timeout: 0.4)
                         let pendingItems = [colimaPending ? "colima" : nil, gatewayPending ? "Hermes gateway" : nil]
                             .compactMap { $0 }.joined(separator: " + ")
-                        log("warn  \(pendingItems) restore failed; queued for retry")
-                        if workerPID <= 0 {
-                            log("warn  could not start restore worker; run \"game-mode off --now\" to retry")
+                        switch spawn {
+                        case .failed:
+                            restoreStateAfterWorkerSpawnFailure()
+                            log("error  could not start restore worker; state and queue kept — try again")
+                            return finish(false)
+                        case .started, .ready:
+                            log("warn  \(pendingItems) restore failed; queued for retry")
+                            log("state cleared")
+                            log("free memory now: \(freeMemoryString())")
+                            return finish(true)
                         }
-                        log("state cleared")
-                        log("free memory now: \(freeMemoryString())")
-                        return finish(true)
                     }
                     log("error  could not write the retry queue; state kept — try again")
                     return finish(false)
@@ -901,12 +940,19 @@ public final class GameEngine {
                 log("error  restore queue saved but the state file could not be removed: \(env.stateFile.path); worker not started — try again")
                 return finish(false)
             }
-            let workerPID = ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env)
-            if workerPID > 0 {
-                log("background worker armed (survives sleep; re-staggers after a wake-up)")
+            let spawn = spawnRestoreWorkerAndConfirm(timeout: 0.4)
+            switch spawn {
+            case .failed:
+                restoreStateAfterWorkerSpawnFailure()
+                log("error  could not start restore worker; state and queue kept — try again")
+                return finish(false)
+            case .ready:
+                log("background worker armed (ready; survives sleep; re-staggers after a wake-up)")
                 log("(use \"game-mode off --now\" to resume everything instantly)")
-            } else {
-                log("warn  could not start restore worker; run \"game-mode off\" again to re-arm")
+            case .started:
+                log("background worker armed (survives sleep; re-staggers after a wake-up)")
+                log("note  restore worker started; waiting for it to confirm the role lock")
+                log("(use \"game-mode off --now\" to resume everything instantly)")
             }
             log("state cleared")
             log("free memory now: \(freeMemoryString())")
@@ -1104,9 +1150,21 @@ public final class GameEngine {
         } else {
             list.protectedIds.removeAll { $0 == jobID }
             if !name.isEmpty {
-                // Only drop the name shield when no other job shares it.
-                let shared = JobStore.loadJobs(env).contains { $0.id != jobID && $0.name == name }
-                if !shared { list.protectedNames.removeAll { $0 == name } }
+                // Drop the name shield unless another independently protected ID still maps to
+                // that name (same-name siblings shielded by their own ids keep it; a mere
+                // unprotected namesake does not).
+                var nameByID: [String: String] = [:]
+                for job in JobStore.loadJobs(env) where nameByID[job.id] == nil {
+                    nameByID[job.id] = job.name
+                }
+                for provider in AgentCatalog.load(env).providers where provider.isHook {
+                    let id = ProviderHook.jobID(provider.id)
+                    if nameByID[id] == nil { nameByID[id] = provider.name }
+                }
+                let neededByAnotherProtectedID = list.protectedIds.contains { nameByID[$0] == name }
+                if !neededByAnotherProtectedID {
+                    list.protectedNames.removeAll { $0 == name }
+                }
             }
         }
         return JobStore.saveProtect(env, list)

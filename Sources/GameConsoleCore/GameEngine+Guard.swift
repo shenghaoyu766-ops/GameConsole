@@ -111,8 +111,11 @@ extension GameEngine {
                     let pendingIds = Set(guardPendingJobs.map { $0.id })
                     // Any enabled, unprotected job must be paused while game mode is on — including
                     // one that the user re-enabled manually after the guard already paused it.
+                    // Cron jobs whose id collides with the provider-hook prefix are skipped: they
+                    // are ambiguous and must never be paused via the wrong backend.
                     let targets = jobs.filter { job in
-                        job.enabled && !JobStore.isProtected(job, protect) && !pendingIds.contains(job.id)
+                        job.enabled && !ProviderHook.isProviderJob(job.id)
+                            && !JobStore.isProtected(job, protect) && !pendingIds.contains(job.id)
                     }
                     if !targets.isEmpty {
                         let results = pauseJobsConcurrently(targets)

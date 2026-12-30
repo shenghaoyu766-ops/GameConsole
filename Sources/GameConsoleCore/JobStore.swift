@@ -151,8 +151,21 @@ enum JobStore {
               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return nil
         }
-        let ids = (obj["protected_ids"] as? [Any])?.compactMap { $0 as? String } ?? []
-        let names = (obj["protected_names"] as? [Any])?.compactMap { $0 as? String } ?? []
+        // Validate every present field: a wrong type (e.g. protected_ids as a string) or a
+        // non-string element must be treated as a corrupt protect file, never as an empty list.
+        func stringList(_ key: String) -> [String]? {
+            guard let raw = obj[key] else { return [] }
+            if raw is NSNull { return [] }
+            guard let array = raw as? [Any] else { return nil }
+            var out: [String] = []
+            for element in array {
+                guard let text = element as? String else { return nil }
+                if !text.isEmpty { out.append(text) }
+            }
+            return out
+        }
+        guard let ids = stringList("protected_ids"),
+              let names = stringList("protected_names") else { return nil }
         return ProtectList(protectedIds: ids, protectedNames: names)
     }
     @discardableResult

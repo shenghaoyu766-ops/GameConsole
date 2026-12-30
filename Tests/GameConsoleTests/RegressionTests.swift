@@ -638,4 +638,178 @@ final class RegressionTests: GameConsoleTestCase {
         XCTAssertTrue(fixture.readText(hookLog).contains("resume"), fixture.readText(hookLog))
         XCTAssertNil(JobStore.loadQueue(fixture.env))
     }
+
+    // Item 11: protect field validation, same-name unprotect, protected hook panel entry.
+    func testProtectFileWrongTypesAreCorrupt() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha")])
+        let badPayloads = [
+            #"{"protected_ids":"provider:demo","protected_names":[]}"#,
+            #"{"protected_ids":["a"],"protected_names":"Alpha"}"#,
+            #"{"protected_ids":[1],"protected_names":[]}"#,
+            #"{"protected_ids":["a"],"protected_names":[true]}"#,
+        ]
+        for payload in badPayloads {
+            try payload.write(to: fixture.env.protectFile, atomically: true, encoding: .utf8)
+            XCTAssertNil(JobStore.loadProtectChecked(fixture.env), "wrong type must be corrupt: \(payload)")
+            let on = fixture.engine.turnOn()
+            XCTAssertFalse(on.ok, on.output)
+            XCTAssertTrue(on.output.contains("protect file is unreadable"), on.output)
+            XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, true)
+            XCTAssertNil(JobStore.loadState(fixture.env))
+            XCTAssertFalse(fixture.engine.setProtected(jobID: "a", name: "Alpha", protected: true))
+        }
+        try #"{"protected_ids":["a"],"protected_names":["Alpha"]}"#.write(to: fixture.env.protectFile, atomically: true, encoding: .utf8)
+        XCTAssertNotNil(JobStore.loadProtectChecked(fixture.env))
+    }
+
+    func testSameNameJobsProtectUnprotectAndReenter() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha"), jobFixture("b", "Alpha")])
+        let engine = fixture.engine
+        XCTAssertTrue(engine.setProtected(jobID: "a", name: "Alpha", protected: true))
+        XCTAssertTrue(engine.setProtected(jobID: "b", name: "Alpha", protected: true))
+        var list = JobStore.loadProtect(fixture.env)
+        XCTAssertEqual(Set(list.protectedIds), ["a", "b"])
+        XCTAssertEqual(list.protectedNames, ["Alpha"])
+
+        let on = engine.turnOn()
+        XCTAssertTrue(on.ok, on.output)
+        XCTAssertFalse(fixture.calls.contains("cron pause a"), "both same-name jobs are protected")
+        XCTAssertFalse(fixture.calls.contains("cron pause b"))
+        XCTAssertEqual(JobStore.loadState(fixture.env)?.pausedJobs ?? [], [])
+        let off = engine.turnOff(now: true)
+        XCTAssertTrue(off.ok, off.output)
+
+        XCTAssertTrue(engine.setProtected(jobID: "a", name: "Alpha", protected: false))
+        list = JobStore.loadProtect(fixture.env)
+        XCTAssertEqual(list.protectedIds, ["b"])
+        XCTAssertEqual(list.protectedNames, ["Alpha"], "name still needed by protected id b")
+        XCTAssertTrue(engine.setProtected(jobID: "b", name: "Alpha", protected: false))
+        list = JobStore.loadProtect(fixture.env)
+        XCTAssertTrue(list.protectedIds.isEmpty)
+        XCTAssertTrue(list.protectedNames.isEmpty, "no independent protected ID needs the name anymore")
+
+        let onAgain = engine.turnOn()
+        XCTAssertTrue(onAgain.ok, onAgain.output)
+        XCTAssertTrue(fixture.calls.contains("cron pause a"), fixture.calls)
+        XCTAssertTrue(fixture.calls.contains("cron pause b"), fixture.calls)
+        XCTAssertEqual(Set(JobStore.loadState(fixture.env)?.pausedJobs.map { $0.id } ?? []), ["a", "b"])
+    }
+
+    func testUnprotectingOneOfTwoSameNameJobsWithoutShieldingOtherReleasesName() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha"), jobFixture("b", "Alpha")])
+        let engine = fixture.engine
+        XCTAssertTrue(engine.setProtected(jobID: "a", name: "Alpha", protected: true))
+        XCTAssertTrue(engine.setProtected(jobID: "a", name: "Alpha", protected: false))
+        let list = JobStore.loadProtect(fixture.env)
+        XCTAssertTrue(list.protectedIds.isEmpty)
+        XCTAssertTrue(list.protectedNames.isEmpty, "unprotected namesake b does not keep the name shield")
+    }
+
+    func testProtectedHookHasPanelRowAndCanBeUnprotectedThenPausedOnReentry() throws {
+        let fixture = try makeFixture(colima: false)
+        let hookLog = try writeHookProvider(fixture)
+        let engine = fixture.engine
+        XCTAssertTrue(engine.setProtected(jobID: "provider:demo", name: "Demo Agent", protected: true))
+        var status = engine.status()
+        XCTAssertTrue(status.jobs.contains { $0.id == "provider:demo" && $0.name == "Demo Agent" },
+                      "protected hook must have a panel row so it can be unprotected: \(status.jobs)")
+        XCTAssertTrue(status.protectedIds.contains("provider:demo"))
+
+        let on = engine.turnOn()
+        XCTAssertTrue(on.ok, on.output)
+        XCTAssertFalse(fixture.readText(hookLog).contains("pause"), "protected hook stays unpaused")
+        XCTAssertEqual(JobStore.loadState(fixture.env)?.pausedJobs ?? [], [])
+        let off = engine.turnOff(now: true)
+        XCTAssertTrue(off.ok, off.output)
+
+        status = engine.status()
+        XCTAssertTrue(status.jobs.contains { $0.id == "provider:demo" },
+                      "protected hook row must still be available while game mode is off")
+        XCTAssertTrue(engine.setProtected(jobID: "provider:demo", name: "Demo Agent", protected: false))
+        status = engine.status()
+        XCTAssertFalse(status.jobs.contains { $0.id == "provider:demo" },
+                       "unprotected hook without pause state must not keep a row")
+        XCTAssertFalse(status.protectedIds.contains("provider:demo"))
+
+        let onAgain = engine.turnOn()
+        XCTAssertTrue(onAgain.ok, onAgain.output)
+        XCTAssertTrue(fixture.readText(hookLog).contains("pause"), "unprotected hook must be paused on re-entry")
+        XCTAssertEqual(JobStore.loadState(fixture.env)?.pausedJobs.map { $0.id }, ["provider:demo"])
+    }
+
+    // Item 12: a cron job whose id collides with the provider hook prefix is never paused via cron.
+    func testCronJobWithProviderPrefixCollisionStaysOnHookBackend() throws {
+        let fixture = try makeFixture(colima: false)
+        let hookLog = try writeHookProvider(fixture)
+        try fixture.writeJobs([jobFixture("provider:demo", "Cron Demo")])
+        let engine = fixture.engine
+
+        let on = engine.turnOn()
+        XCTAssertTrue(on.ok, on.output)
+        XCTAssertTrue(on.output.contains("conflicts with provider hook id prefix"), on.output)
+        XCTAssertTrue(fixture.readText(hookLog).contains("pause"), fixture.readText(hookLog))
+        XCTAssertFalse(fixture.calls.contains("cron pause provider:demo"),
+                       "cron job with provider prefix must be refused, not paused via cron: \(fixture.calls)")
+        let state = try XCTUnwrap(JobStore.loadState(fixture.env))
+        XCTAssertEqual(state.pausedJobs, [PausedJob(id: "provider:demo", name: "Demo Agent")])
+
+        XCTAssertFalse(engine.guardSyncOnce())
+        XCTAssertFalse(fixture.calls.contains("cron pause provider:demo"),
+                       "guard must also skip the conflicting cron job: \(fixture.calls)")
+
+        let off = engine.turnOff(now: true)
+        XCTAssertTrue(off.ok, off.output)
+        XCTAssertTrue(fixture.readText(hookLog).contains("resume"), fixture.readText(hookLog))
+        XCTAssertFalse(fixture.calls.contains("cron resume provider:demo"), fixture.calls)
+    }
+
+    // Item 18: spawn failures keep state/queue and return non-zero for first/again on and off.
+    func testGuardAndWorkerSpawnFailuresReturnNonZeroAndPreserveState() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha")])
+        let missing = fixture.root.appendingPathComponent("missing-self").path
+        let engine = GameEngine(env: fixture.env, selfExecutable: missing)
+
+        let firstOn = engine.turnOn()
+        XCTAssertFalse(firstOn.ok, firstOn.output)
+        XCTAssertTrue(firstOn.output.contains("could not start guard"), firstOn.output)
+        XCTAssertEqual(JobStore.loadState(fixture.env)?.pausedJobs.map { $0.id }, ["a"],
+                       "state kept after guard spawn failure")
+        XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, false)
+
+        let secondOn = engine.turnOn()
+        XCTAssertFalse(secondOn.ok, "re-arm guard failure on an already-on state must not return ok: \(secondOn.output)")
+        XCTAssertTrue(secondOn.output.contains("already on"), secondOn.output)
+        XCTAssertTrue(secondOn.output.contains("could not be started"), secondOn.output)
+        XCTAssertEqual(JobStore.loadState(fixture.env)?.pausedJobs.map { $0.id }, ["a"])
+
+        let off = engine.turnOff(now: false)
+        XCTAssertFalse(off.ok, "worker creation failure after queuing must return non-zero: \(off.output)")
+        XCTAssertTrue(off.output.contains("could not start restore worker"), off.output)
+        XCTAssertFalse(off.output.contains("state cleared"), off.output)
+        XCTAssertEqual(JobStore.loadState(fixture.env)?.pausedJobs.map { $0.id }, ["a"],
+                       "state restored when the worker cannot be created")
+        let queue = try XCTUnwrap(JobStore.loadQueue(fixture.env), "restore queue must be kept")
+        XCTAssertEqual(queue.pending.map { $0.id }, ["a"])
+    }
+
+    func testOffNowSpawnFailureWithFailedResumeKeepsStateAndQueue() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha")])
+        let missing = fixture.root.appendingPathComponent("missing-self").path
+        let engine = GameEngine(env: fixture.env, selfExecutable: missing)
+        let on = engine.turnOn()
+        XCTAssertFalse(on.ok, on.output) // guard spawn already fails; state still records paused a
+        setTestEnv("HOSTILE_FAIL_ID", "a")
+        defer { setTestEnv("HOSTILE_FAIL_ID", nil) }
+        let off = engine.turnOff(now: true)
+        XCTAssertFalse(off.ok, off.output)
+        XCTAssertTrue(off.output.contains("could not start restore worker"), off.output)
+        XCTAssertNotNil(JobStore.loadState(fixture.env))
+        let queue = try XCTUnwrap(JobStore.loadQueue(fixture.env))
+        XCTAssertEqual(queue.pending.map { $0.id }, ["a"])
+    }
 }
