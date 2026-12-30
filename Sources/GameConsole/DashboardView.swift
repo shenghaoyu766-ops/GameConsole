@@ -125,10 +125,15 @@ struct DashboardView: View {
     private var colimaChip: some View {
         if !model.colimaInstalled {
             chip(lang.pick("colima 未安装", "colima not installed"), color: .secondary)
-        } else if model.metrics.colimaRunning {
-            chip(lang.pick("colima 运行中", "colima running"), color: .orange)
         } else {
-            chip(lang.pick("colima 已停", "colima stopped"), color: .secondary)
+            switch model.metrics.colimaActivity {
+            case .running:
+                chip(lang.pick("colima 运行中", "colima running"), color: .orange)
+            case .stopped:
+                chip(lang.pick("colima 已停", "colima stopped"), color: .secondary)
+            case .unknown:
+                chip(lang.pick("colima 状态未知", "colima unknown"), color: .secondary)
+            }
         }
     }
     private func chip(_ text: String, color: Color) -> some View {

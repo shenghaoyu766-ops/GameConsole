@@ -199,18 +199,20 @@ final class DashboardModel: ObservableObject {
         )
     }
     func updateSettings(_ transform: (inout ConsoleSettings) -> Void) {
-        var next = settings
-        transform(&next)
-        next = next.normalized()
-        guard next != settings else { return }
         let old = settings
-        settings = next
-        if SettingsStore.save(engine.env, next) {
-            settingsNote = nil
-        } else {
+        let outcome = SettingsStore.updating(engine.env, current: old, transform)
+        guard outcome.saved else {
+            // A failed save must roll the UI back to the persisted settings: the engine keeps
+            // reading the old file, so showing the new toggle would misreport what will run.
+            settings = outcome.settings
             settingsNote = loc("设置保存失败：无法写入状态目录",
                                "Could not save settings: state folder is not writable")
+            return
         }
+        settingsNote = nil
+        let next = outcome.settings
+        guard next != old else { return }
+        settings = next
         if next.refreshInterval != old.refreshInterval, panelOpen, !showingSettings {
             startActiveTimer()
         }
@@ -371,10 +373,10 @@ final class DashboardModel: ObservableObject {
         // follow-up sample (~250 ms) supplies the new delta instead of flashing an em dash.
         var merged = newMetrics
         if merged.cpuPct == nil { merged.cpuPct = metrics.cpuPct }
-        if merged.gpuPct == nil { merged.gpuPct = metrics.gpuPct }
-        if merged.gpuMemBytes == nil { merged.gpuMemBytes = metrics.gpuMemBytes }
         if merged.freeMemPct == nil { merged.freeMemPct = metrics.freeMemPct }
         if merged.memUsedPct == nil { merged.memUsedPct = metrics.memUsedPct }
+        // GPU pct and GPU memory are a device-paired cache owned by Sampler; never backfill
+        // them independently or device B's load can be shown with device A's memory.
         if metrics != merged { metrics = merged }
         if panelOpen, newMetrics.cpuPct == nil { scheduleFastPrime() }
     }
@@ -497,14 +499,24 @@ final class DashboardModel: ObservableObject {
         let pid = proc.pid
         let name = proc.name
         let path = proc.path
+        let startSec = proc.startSec
+        let startUsec = proc.startUsec
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let ok = GameEngine.terminate(pid: pid, expectedPath: path)
+            let result = GameEngine.terminate(pid: pid, expectedPath: path,
+                                              startSec: startSec, startUsec: startUsec)
             onMain {
                 guard let self else { return }
-                if ok {
+                switch result {
+                case .exited:
                     self.topProcs.removeAll { $0.pid == pid }
                     self.actionOutput = self.loc("已结束 \(name)", "Ended \(name)")
-                } else {
+                case .stillRunning:
+                    self.actionOutput = self.loc("已发送结束请求给 \(name)",
+                                                 "End request sent to \(name)")
+                case .identityMismatch:
+                    self.actionOutput = self.loc("\(name) 已退出或已变为其他进程",
+                                                 "\(name) exited or is a different process")
+                case .signalFailed:
                     self.actionOutput = self.loc("无法结束 \(name)", "Could not end \(name)")
                 }
                 self.refreshAll()

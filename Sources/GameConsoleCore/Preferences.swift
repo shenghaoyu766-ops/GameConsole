@@ -50,12 +50,16 @@ public struct ConsoleSettings: Codable, Equatable, Sendable {
 }
 
 public enum SettingsStore {
+    /// Test-only hook: when set, `save` delegates here instead of writing the settings file, so
+    /// tests can force a save failure while state/other writes still succeed.
+    static var testSaveOverride: ((HermesEnv, ConsoleSettings) -> Bool)?
     public static func load(_ env: HermesEnv) -> ConsoleSettings {
         guard let data = try? Data(contentsOf: env.settingsFile) else { return ConsoleSettings() }
         return ((try? JSONDecoder().decode(ConsoleSettings.self, from: data)) ?? ConsoleSettings()).normalized()
     }
     @discardableResult
     public static func save(_ env: HermesEnv, _ settings: ConsoleSettings) -> Bool {
+        if let override = testSaveOverride { return override(env, settings) }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(settings.normalized()) else { return false }
@@ -66,6 +70,19 @@ public enum SettingsStore {
         } catch {
             return false
         }
+    }
+    /// Persist a settings mutation BEFORE publishing it to the UI: on success the new value is
+    /// returned; on failure the caller keeps the previously persisted value (the engine reads
+    /// the file, so a published-but-unsaved toggle would disagree with what actually runs).
+    public static func updating(_ env: HermesEnv, current: ConsoleSettings,
+                                _ transform: (inout ConsoleSettings) -> Void)
+        -> (settings: ConsoleSettings, saved: Bool, changed: Bool) {
+        var next = current
+        transform(&next)
+        next = next.normalized()
+        guard next != current else { return (current, true, false) }
+        if save(env, next) { return (next, true, true) }
+        return (current, false, false)
     }
 }
 
