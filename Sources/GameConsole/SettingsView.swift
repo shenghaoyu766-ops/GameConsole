@@ -11,7 +11,7 @@ struct SettingsView: View {
     @State private var helpMessage = ""
     private var lang: AppLanguage { model.language }
     private var version: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.4.2"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.4.3"
     }
     private var projectURL: URL? {
         guard let raw = Bundle.main.object(forInfoDictionaryKey: "GCProjectURL") as? String, !raw.isEmpty else { return nil }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sandboxed end-to-end tests for the GameConsole v1.4.2 `game-mode` CLI.
+"""Sandboxed end-to-end tests for the GameConsole v1.4.3 `game-mode` CLI.
 
 Runs the REAL GameConsole binary against a throwaway HERMES_HOME per scenario,
 with fake `hermes` (HERMES_BIN) and `colima` (GAMECONSOLE_COLIMA_BIN) wrappers,
@@ -1636,7 +1636,7 @@ def scenario_12(chk, binary):
     try:
         res = run_cli(sb, ["--version"], timeout=15)
         chk.check(res.rc == 0, "`--version` exits 0", res.describe())
-        chk.check("1.4.2" in res.text, "`--version` output contains '1.4.2'", res.describe())
+        chk.check("1.4.3" in res.text, "`--version` output contains '1.4.3'", res.describe())
     finally:
         cleanup_sandbox(sb)
 
@@ -1851,7 +1851,7 @@ def main(argv):
         runner.run("9. on --dry-run: plan only, no mutation", lambda c: scenario_9(c, binary))
         runner.run("10. idempotent off with nothing on", lambda c: scenario_10(c, binary))
         runner.run("11. unknown flag exits 2", lambda c: scenario_11(c, binary))
-        runner.run("12. --version prints 1.4.2", lambda c: scenario_12(c, binary))
+        runner.run("12. --version prints 1.4.3", lambda c: scenario_12(c, binary))
         runner.run("13. custom agent hook + optional graceful quit",
                    lambda c: scenario_13(c, binary))
         runner.run("14. launchd Hermes gateway suspend/resume",

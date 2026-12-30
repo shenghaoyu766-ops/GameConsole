@@ -65,7 +65,7 @@ struct DashboardView: View {
                 )
             Text("Game Console").font(.system(size: 16, weight: .bold, design: .rounded))
                 .foregroundStyle(.primary).fixedSize()
-            Text("v1.4.2").font(.system(size: 10, weight: .medium, design: .monospaced))
+            Text("v1.4.3").font(.system(size: 10, weight: .medium, design: .monospaced))
                 .foregroundStyle(.secondary).padding(.horizontal, 5).padding(.vertical, 1.5)
                 .background(Capsule().fill(Color.primary.opacity(0.055))).fixedSize()
             Spacer(minLength: 4)

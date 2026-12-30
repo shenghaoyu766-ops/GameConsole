@@ -267,7 +267,7 @@ start attempt timed out after ~600 s (`RuntimeError: Failed to start the Hindsig
 
 <h2 id="panel">🖥️ 面板 / Panel</h2>
 
-- Header: icon tile, `Game Console v1.4.2`, status pill (游戏模式 / 正常), refresh button and
+- Header: icon tile, `Game Console v1.4.3`, status pill (游戏模式 / 正常), refresh button and
   settings gear (top-right).
 - Three gradient ring gauges (CPU / GPU / 内存) with rounded monospaced digits and 0.5 s spring.
 - Meta chips: GPU 内存, Swap, colima 运行中/已停/未安装, 恢复排队 n.
@@ -471,7 +471,7 @@ one-off SwiftUI teardown burst; idle steady state is the number above.
 
 ```bash
 cd GameConsole
-swift test                          # 123 XCTest cases (incl. stress + perf budgets)
+swift test                          # 218 XCTest cases (incl. stress + perf budgets)
 python3 scripts/sandbox_e2e.py      # 14 isolated CLI scenarios (temp HERMES_HOME + fake tools)
 python3 scripts/stress_e2e.py       # 5 extra hostile-env CLI scenarios (unicode/space/read-only/...)
 ./build.sh                          # release build + app bundle + ad-hoc codesign
@@ -655,8 +655,46 @@ all fixed (tests in `HelperTests.swift` / `RegressionTests.swift` / `WorkerGuard
 
 <h2 id="changelog">📝 版本记录 / Version log</h2>
 
-Release version is `CFBundleShortVersionString` (`1.4.2`); `CFBundleVersion` is a monotonic build
-number (currently `7`) that increments with every build.
+Release version is `CFBundleShortVersionString` (`1.4.3`); `CFBundleVersion` is a monotonic build
+number (currently `8`) that increments with every build.
+
+### 1.4.3 — 2026-12-30
+
+Three adversarial-review follow-up batches (49 review items) plus a version sweep:
+
+- **P1 (14 items) — durability & safety**: `on`/`off`/flush validate and read before any side
+  effect, confirm the restore worker is stopped before touching jobs/colima/gateway and re-arm it
+  when a later step fails; `on` persists state before pausing and records each pause/hook result;
+  the guard re-reads state under the op lock and obeys the session's recorded choice; the worker
+  commits a delta under the op lock with per-item progress and an exit flush; failed deletes are
+  failures; unreadable locks fail closed (free/busy/error) and signals re-verify identity before
+  every TERM/KILL; the protect list is validated and applied to hook providers even without
+  `jobs.json`; colima/gateway restore duties are persisted before the side effect and cleared only
+  after verified success; hook argv is preserved verbatim; the CLI resolves commands the same way
+  detection does (PATH only, no cwd fallback).
+- **P2 (26 items) — concurrency, reads, CLI & sampling**: worker stop checked before side effects;
+  corrupt state/queue/jobs distinguish missing/corrupt/I/O errors with strict numeric bounds;
+  gateway probe is loaded/absent/unknown with write-before-bootout; `status` lists service-only
+  pending work and exits non-zero on unknown critical state; corrupt protect fields and same-name
+  double shields fixed; settings are saved before the UI publishes them; synchronous hooks run in
+  their own process group with bounded cleanup; sampling uses `(free_count + inactive_count)` and a
+  paired per-device GPU cache reset on device change/stale/failure; Colima requires instance
+  evidence; per-process CPU baselines are keyed by start time; manual termination reports `exited`
+  only after observing exit.
+- **P3 (9 items)**: CLI argument-shape validation before dispatch (empty arguments and extra
+  internal `--guard`/`--restore-worker` arguments exit 2); `parseGPUStats` rejects values at 2^64
+  instead of trapping in `UInt64(_:)`; `rssBytes` now reports `ri_resident_size` (real RSS);
+  CLI `status` and the panel share one process snapshot, so other-user models whose rusage is
+  denied are consistently skipped by sampling and unload; the Ollama name cache expires after 60 s
+  so renamed/deleted/multi-alias manifests refresh; an `enabled=true` job with stale `paused_at`
+  markers shows active in the dashboard like the engine treats it; the timeout reminder, README,
+  Contract docs and `off` output state that unloaded local models must be reloaded on demand
+  (restore covers tasks, colima and the gateway); permanent restore-failure notices carry the job
+  id and the working manual entry (`hermes cron resume <id>` or the hook entry) instead of the
+  ineffective `off --now`; the restore log completes short writes and retries EINTR, recording
+  failures.
+- Verified: 218 unit tests (95 new since 1.4.2), 14/14 sandbox e2e, 5/5 stress e2e, release build
+  0 warnings. Production Swift 8,038 lines.
 
 ### 1.4.2 — 2026-12-25
 

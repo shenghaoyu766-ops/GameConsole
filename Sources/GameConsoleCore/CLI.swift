@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 
 public enum CLI {
-    static let version = "GameConsole 1.4.2"
+    static let version = "GameConsole 1.4.3"
     static let usageText = """
     \(version) (game-mode) — free CPU, GPU and RAM before a game session
     usage:
