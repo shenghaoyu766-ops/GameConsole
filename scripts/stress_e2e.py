@@ -78,7 +78,13 @@ def scenario_unicode_space_home(root: Path):
     assert "colima stop disabled in settings" in r.stdout, r.stdout
     assert state_exists(home)
     r = run(env, "status")
-    assert r.returncode == 0 and "mode: game mode on" in r.stdout.lower(), r.stdout
+    # GAMECONSOLE_COLIMA_BIN points at a nonexistent binary: status reports colima as
+    # unknown (127) and exits non-zero while still showing the game-mode state.
+    assert (
+        r.returncode == 1
+        and "mode: game mode on" in r.stdout.lower()
+        and "colima: unknown" in r.stdout.lower()
+    ), r.stdout
     r = run(env, "off", "--now")
     assert r.returncode == 0, r.stdout + r.stderr
     assert not state_exists(home), "state must be cleared"
