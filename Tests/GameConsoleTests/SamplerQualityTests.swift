@@ -70,6 +70,84 @@ final class SamplerQualityTests: XCTestCase {
         }
     }
 
+    // MARK: P3: UInt64 conversion boundary (2^64 is representable as Double, UInt64(2^64) traps)
+
+    func testParseGPUStatsRejectsTwoToThe64AndAcceptsNextDown() {
+        let twoTo64: Double = 18_446_744_073_709_551_616.0
+        XCTAssertEqual(twoTo64, Double(UInt64.max), "precondition: Double(UInt64.max) rounds up to 2^64")
+        XCTAssertNil(Sampler.parseGPUStats(["In use system memory": twoTo64]).memBytes,
+                     "2^64 is not convertible to UInt64 and must not trap")
+        XCTAssertNil(Sampler.parseGPUStats(["In use system memory": NSNumber(value: UInt64.max)]).memBytes,
+                     "NSNumber(UInt64.max).doubleValue rounds to 2^64 -> rejected")
+        let below = twoTo64.nextDown
+        let parsed = Sampler.parseGPUStats(["In use system memory": below])
+        XCTAssertEqual(parsed.memBytes, UInt64(below))
+        XCTAssertEqual(parsed.memBytes, 18_446_744_073_709_549_568)
+        XCTAssertNil(Sampler.parseGPUStats(["Device Utilization %": twoTo64]).pct)
+    }
+
+    // MARK: P3: rssBytes is resident set size (not phys_footprint)
+
+    func testRssBytesUsesResidentSizeOnModelAndProcessRows() {
+        var info = rusage_info_v2()
+        info.ri_resident_size = 111_000
+        info.ri_phys_footprint = 999_000
+        let sample = ProcessTable.usageSample(from: info)
+        XCTAssertEqual(sample.rssBytes, 111_000, "rssBytes must come from ri_resident_size, not footprint")
+        XCTAssertNotEqual(sample.rssBytes, info.ri_phys_footprint)
+
+        let fake = FakeProcessTable()
+        let pid: Int32 = 7101
+        let path = "/opt/homebrew/bin/llama-server"
+        let resident: UInt64 = 111_000
+        fake.add(id: ProcessTable.ProcIdentity(pid: pid, path: path, startSec: 500, startUsec: 1),
+                 args: [path, "--model", "/models/Qwen3-4B.gguf"], cpuNs: 0, rssBytes: resident)
+        FakeProcessTable.install(fake)
+        defer { FakeProcessTable.restore() }
+
+        let sampler = Sampler()
+        let modelRow = sampler.sampleSystem().llama.first { $0.pid == pid }
+        XCTAssertEqual(modelRow?.name, "Qwen3-4B")
+        XCTAssertEqual(modelRow?.rssBytes, resident, "CLI model row reports the injected resident size")
+
+        _ = sampler.samplePanel(limit: 10) // baseline
+        Thread.sleep(forTimeInterval: 1.05)
+        fake.mutate(pid) { $0.cpuNs = 1_000_000_000 }
+        let panel = sampler.samplePanel(limit: 10)
+        XCTAssertEqual(panel.metrics.llama.first { $0.pid == pid }?.rssBytes, resident,
+                       "panel model row reports the injected resident size")
+        let processRow = panel.top.first { $0.pid == pid }
+        XCTAssertNotNil(processRow, "the same process must appear in the top-process rows")
+        XCTAssertEqual(processRow?.rssBytes, resident, "panel process row reports the injected resident size")
+    }
+
+    // MARK: P3: CLI and panel use the same model sampling scope (path readable, usage denied)
+
+    func testSharedPathModelWithDeniedUsageIsSkippedConsistently() {
+        let fake = FakeProcessTable()
+        let visiblePID: Int32 = 7201
+        let deniedPID: Int32 = 7202
+        let path = "/opt/homebrew/bin/llama-server"
+        fake.add(id: ProcessTable.ProcIdentity(pid: visiblePID, path: path, startSec: 600, startUsec: 1),
+                 args: [path, "--model", "/models/Kept.gguf"], cpuNs: 1_000_000_000, rssBytes: 4096)
+        fake.add(id: ProcessTable.ProcIdentity(pid: deniedPID, path: path, startSec: 600, startUsec: 2),
+                 args: [path, "--model", "/models/Other.gguf"], cpuNs: 1_000_000_000, rssBytes: 8192)
+        // Another user's llama-server: the path and identity are readable, rusage is refused.
+        fake.usageDenied = [deniedPID]
+        FakeProcessTable.install(fake)
+        defer { FakeProcessTable.restore() }
+
+        XCTAssertEqual(fake.procs[deniedPID]?.id.path, path, "precondition: path stays readable")
+        let system = Sampler().sampleSystem()
+        XCTAssertEqual(system.llama.map { $0.pid }, [visiblePID])
+        let panel = Sampler().samplePanel(limit: 10).metrics
+        XCTAssertEqual(panel.llama.map { $0.pid }, [visiblePID])
+        XCTAssertEqual(system.llama.map { $0.pid }, panel.llama.map { $0.pid },
+                       "CLI and panel must agree on which model runners exist")
+        XCTAssertEqual(ProcessTable.localModelProcesses().map { $0.id.pid }, [visiblePID],
+                       "unload targets the same manageable scope")
+    }
+
     func testParseGPUStatsRejectsNonFiniteValues() {
         XCTAssertNil(Sampler.parseGPUStats(["Device Utilization %": Double.infinity]).pct)
         XCTAssertNil(Sampler.parseGPUStats(["Device Utilization %": Double.nan]).pct)

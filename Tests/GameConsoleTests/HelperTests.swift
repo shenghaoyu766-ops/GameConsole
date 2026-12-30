@@ -452,6 +452,48 @@ final class HelperTests: GameConsoleTestCase {
         XCTAssertEqual(CLI.stageLabel(.flushingQueue), "flushing restore queue")
     }
 
+    func testCLIArgumentShapeValidation() {
+        // Empty-string arguments are rejected with exit 2 for every command (public and internal)
+        // before any dispatch/side effect: `on ""` must never run a real turn-on.
+        let emptyCases: [[String]] = [
+            ["on", ""], ["off", ""], ["status", ""], ["--help", ""], ["--version", ""],
+            ["--guard", ""], ["--restore-worker", ""], [""], ["", "on"], ["off", "--now", ""],
+        ]
+        for args in emptyCases {
+            guard case .failure(.emptyArgument) = CLI.parse(args: args) else {
+                XCTFail("empty argument must fail parsing: \(args)")
+                continue
+            }
+            XCTAssertEqual(CLI.run(args: args), 2, "\(args) must exit 2 without side effects")
+        }
+        // Internal commands accept no extra arguments at all (previously even --dry-run was ignored).
+        for args in [["--guard", "--dry-run"], ["--restore-worker", "--dry-run"],
+                     ["--guard", "extra"], ["--restore-worker", "--now"]] {
+            guard case .failure(.unexpectedArgument) = CLI.parse(args: args) else {
+                XCTFail("internal command with extra args must fail: \(args)")
+                continue
+            }
+            XCTAssertEqual(CLI.run(args: args), 2, "\(args) must exit 2")
+        }
+        // Wrong flags keep their existing meaning (exit 2), and repeats stay idempotent.
+        XCTAssertEqual(CLI.parse(args: ["on", "--now"]), .failure(.unknownFlag("--now")))
+        XCTAssertEqual(CLI.run(args: ["on", "--now"]), 2)
+        XCTAssertEqual(CLI.parse(args: ["off", "--dry-run"]), .failure(.unknownFlag("--dry-run")))
+        XCTAssertEqual(CLI.run(args: ["off", "--dry-run"]), 2)
+        XCTAssertEqual(CLI.parse(args: ["on", "--dry-run", "--dry-run"]), .success(.on(dryRun: true)))
+        XCTAssertEqual(CLI.parse(args: ["on"]), .success(.on(dryRun: false)))
+        XCTAssertEqual(CLI.parse(args: ["off", "--now", "--now"]), .success(.off(now: true)))
+        XCTAssertEqual(CLI.parse(args: ["off"]), .success(.off(now: false)))
+        XCTAssertEqual(CLI.parse(args: ["status"]), .success(.status))
+        XCTAssertEqual(CLI.parse(args: ["status", "extra"]), .failure(.unexpectedArgument("extra")))
+        XCTAssertEqual(CLI.parse(args: ["--help"]), .success(.help))
+        XCTAssertEqual(CLI.parse(args: ["--version"]), .success(.version))
+        XCTAssertEqual(CLI.parse(args: ["--guard"]), .success(.guardWorker))
+        XCTAssertEqual(CLI.parse(args: ["--restore-worker"]), .success(.restoreWorker))
+        XCTAssertEqual(CLI.parse(args: []), .success(.help))
+        XCTAssertEqual(CLI.parse(args: ["bogus"]), .failure(.unknownCommand("bogus")))
+    }
+
     // MARK: Termination / spawn
 
     func testTerminateRefusesUnsafePids() {

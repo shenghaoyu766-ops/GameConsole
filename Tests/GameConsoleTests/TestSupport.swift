@@ -287,6 +287,9 @@ final class FakeProcessTable {
     private(set) var procs: [Int32: Proc] = [:]
     private(set) var signals: [(pid: Int32, sig: Int32)] = []
     private(set) var identityCalls: [Int32: Int] = [:]
+    /// Pids whose `usage` lookup fails while path/identity stay readable (simulates macOS
+    /// `proc_pid_rusage` EPERM for another user's process, e.g. a shared-path llama-server).
+    var usageDenied: Set<Int32> = []
     /// Called before an identity is returned; a test can mutate `procs` after the Nth lookup.
     var onIdentity: ((Int32, Int) -> Void)?
     var onSignal: ((Int32, Int32) -> Void)?
@@ -320,7 +323,7 @@ final class FakeProcessTable {
             parentPID: { [weak self] pid in self?.procs[pid]?.ppid ?? 0 },
             processGroup: { [weak self] pid in self?.procs[pid]?.id.pid },
             usage: { [weak self] pid in
-                guard let proc = self?.procs[pid] else { return nil }
+                guard let self, let proc = self.procs[pid], !self.usageDenied.contains(pid) else { return nil }
                 return (proc.cpuNs, proc.rssBytes)
             },
             path: { [weak self] pid in self?.procs[pid]?.id.path ?? "" },

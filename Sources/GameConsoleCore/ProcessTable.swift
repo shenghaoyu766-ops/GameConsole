@@ -49,7 +49,14 @@ enum ProcessTable {
         let tb = timebase
         return (ticks / tb.denom) * tb.numer + (ticks % tb.denom) * tb.numer / tb.denom
     }
-    /// Cumulative CPU time (user+system, nanoseconds) and physical footprint (bytes).
+    /// Converts a rusage record into the sampler's (cpuNs, rssBytes) pair. `rssBytes` is the
+    /// resident set size (`ri_resident_size`): the panel and README label this value "RSS" and
+    /// resident size matches it, while `ri_phys_footprint` also counts compressed and IOKit
+    /// memory and differs markedly for model runners with mapped weights.
+    static func usageSample(from info: rusage_info_v2) -> (cpuNs: UInt64, rssBytes: UInt64) {
+        (ticksToNanos(info.ri_user_time + info.ri_system_time), info.ri_resident_size)
+    }
+    /// Cumulative CPU time (user+system, nanoseconds) and resident set size (bytes).
     static func cpuAndMemory(of pid: Int32) -> (cpuNs: UInt64, rssBytes: UInt64)? {
         source.usage(pid)
     }
@@ -226,13 +233,17 @@ enum ProcessTable {
     /// Every process game mode unloads: Ollama/llama.cpp `llama-server` runners, Splash servers
     /// and Splash engines. Only the action path calls this (argv reads are limited to candidates).
     /// Identity is captured first and re-verified after argv classification, so exec/PID reuse
-    /// between the scan and the binding cannot attach an old role to a new process.
+    /// between the scan and the binding cannot attach an old role to a new process. A process
+    /// whose rusage cannot be read (macOS refuses `proc_pid_rusage` for processes owned by other
+    /// users) is not manageable — sampling, the panel and unload all use the same scope and skip
+    /// it instead of counting an unkillable row.
     static func localModelProcesses() -> [ModelProc] {
         let src = source
         var out: [ModelProc] = []
         for entry in scanIdentities() {
             let name = entry.name
             let id = entry.identity
+            guard src.usage(id.pid) != nil else { continue }
             let role: ModelRole?
             if name == "llama-server" {
                 role = .runner
@@ -338,7 +349,7 @@ enum ProcessTable {
             }
         }
         guard rc == 0 else { return nil }
-        return (ticksToNanos(info.ri_user_time + info.ri_system_time), info.ri_phys_footprint)
+        return usageSample(from: info)
     }
     private static func realIsRunning(_ pid: Int32) -> Bool {
         guard pid > 0 else { return false }

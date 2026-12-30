@@ -17,69 +17,109 @@ public enum CLI {
         guard let first = args.first else { return false }
         return ["on", "off", "status", "--help", "-h", "--version", "-v", "--guard", "--restore-worker"].contains(first)
     }
-    public static func run(args: [String]) -> Int32 {
-        guard let command = args.first else {
-            out(usageText)
-            return 0
+    /// Parsed CLI invocation. Parsing is a pure, side-effect-free step so argument shapes can be
+    /// tested without running the engine or touching the state directory.
+    enum Command: Equatable {
+        case help
+        case version
+        case on(dryRun: Bool)
+        case off(now: Bool)
+        case status
+        case guardWorker
+        case restoreWorker
+    }
+    enum ArgumentError: Equatable, Error {
+        case emptyArgument
+        case unknownCommand(String)
+        case unknownFlag(String)
+        case unexpectedArgument(String)
+        var exitCode: Int32 { 2 }
+        var message: String {
+            switch self {
+            case .emptyArgument: return "error: empty argument"
+            case .unknownCommand(let command): return "error: unknown command: \(command)"
+            case .unknownFlag(let flag): return "error: unknown flag: \(flag)"
+            case .unexpectedArgument(let arg): return "error: unknown argument: \(arg)"
+            }
         }
+    }
+    /// Validates the complete argument vector BEFORE dispatch. Every command (public and
+    /// internal) rejects an empty-string argument; internal `--guard` / `--restore-worker` take
+    /// no arguments at all (previously even `--dry-run` was silently ignored); public commands
+    /// accept only their documented flag and repeating the same flag stays idempotent.
+    static func parse(args: [String]) -> Result<Command, ArgumentError> {
+        guard let command = args.first else { return .success(.help) }
         let rest = Array(args.dropFirst())
+        if command.isEmpty { return .failure(.emptyArgument) }
+        if rest.contains(where: { $0.isEmpty }) { return .failure(.emptyArgument) }
         switch command {
         case "-h", "--help":
-            if let extra = rest.first(where: { !$0.isEmpty }) {
-                err("error: unknown argument: \(extra)")
-                return 2
-            }
-            out(usageText)
-            return 0
+            if let extra = rest.first { return .failure(.unexpectedArgument(extra)) }
+            return .success(.help)
         case "-v", "--version":
-            if let extra = rest.first(where: { !$0.isEmpty }) {
-                err("error: unknown argument: \(extra)")
-                return 2
-            }
-            out(version)
-            return 0
+            if let extra = rest.first { return .failure(.unexpectedArgument(extra)) }
+            return .success(.version)
         case "on":
             var dryRun = false
             for arg in rest {
                 if arg == "--dry-run" {
                     dryRun = true
-                } else if !arg.isEmpty {
-                    err("error: unknown flag: \(arg)")
-                    return 2
+                } else {
+                    return .failure(.unknownFlag(arg))
                 }
             }
-            let engine = GameEngine()
-            let result = engine.turnOn(dryRun: dryRun, progress: printProgress)
-            out(result.output)
-            return result.ok ? 0 : 1
+            return .success(.on(dryRun: dryRun))
         case "off":
             var now = false
             for arg in rest {
                 if arg == "--now" {
                     now = true
-                } else if !arg.isEmpty {
-                    err("error: unknown flag: \(arg)")
-                    return 2
+                } else {
+                    return .failure(.unknownFlag(arg))
                 }
             }
+            return .success(.off(now: now))
+        case "status":
+            if let extra = rest.first { return .failure(.unexpectedArgument(extra)) }
+            return .success(.status)
+        case "--guard":
+            if let extra = rest.first { return .failure(.unexpectedArgument(extra)) }
+            return .success(.guardWorker)
+        case "--restore-worker":
+            if let extra = rest.first { return .failure(.unexpectedArgument(extra)) }
+            return .success(.restoreWorker)
+        default:
+            return .failure(.unknownCommand(command))
+        }
+    }
+    public static func run(args: [String]) -> Int32 {
+        switch parse(args: args) {
+        case .failure(let error):
+            err(error.message)
+            if case .unknownCommand = error { err(usageText) }
+            return error.exitCode
+        case .success(.help):
+            out(usageText)
+            return 0
+        case .success(.version):
+            out(version)
+            return 0
+        case .success(.on(let dryRun)):
+            let engine = GameEngine()
+            let result = engine.turnOn(dryRun: dryRun, progress: printProgress)
+            out(result.output)
+            return result.ok ? 0 : 1
+        case .success(.off(let now)):
             let engine = GameEngine()
             let result = engine.turnOff(now: now, progress: printProgress)
             out(result.output)
             return result.ok ? 0 : 1
-        case "status":
-            if let extra = rest.first(where: { !$0.isEmpty }) {
-                err("error: unknown flag: \(extra)")
-                return 2
-            }
+        case .success(.status):
             return runStatus()
-        case "--guard":
+        case .success(.guardWorker):
             return GameEngine().runGuard()
-        case "--restore-worker":
+        case .success(.restoreWorker):
             return GameEngine().runRestoreWorker()
-        default:
-            err("error: unknown command: \(command)")
-            err(usageText)
-            return 2
         }
     }
     // MARK: - Helpers

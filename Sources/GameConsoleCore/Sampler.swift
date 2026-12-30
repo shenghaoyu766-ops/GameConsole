@@ -20,48 +20,13 @@ public final class Sampler {
     static let gpuEMAAlpha = 0.4
     public init() {}
     /// Cheap in-process sample: CPU, GPU, memory, local model engines, colima VM.
-    /// Process lookup is path-only except argv for `llama-server`/`splash` display names and
-    /// candidate `limactl` processes.
+    /// Uses the same process snapshot as `samplePanel` (local-model rows and colima detection are
+    /// limited to processes whose identity AND rusage are readable), so the CLI and the panel
+    /// never disagree about which model runners exist.
     public func sampleSystem() -> SystemMetrics {
         lock.lock()
         defer { lock.unlock() }
-        let cpu = sampleCPU()
-        let gpu = sampleGPU()
-        let mem = sampleMemory()
-        let swap = sampleSwap()
-        var llama: [ProcSample] = []
-        var colimaActivity = ColimaActivity.stopped
-        for proc in ProcessTable.scanIdentities() {
-            if colimaActivity != .running {
-                let activity = Self.colimaActivity(pid: proc.identity.pid, name: proc.name,
-                                                   path: proc.identity.path)
-                if activity == .running {
-                    colimaActivity = .running
-                } else if activity == .unknown && colimaActivity == .stopped {
-                    colimaActivity = .unknown
-                }
-            }
-            if let modelName = ProcessTable.localModelEngineName(
-                pid: proc.identity.pid, path: proc.identity.path, name: proc.name
-            ) {
-                let rss = ProcessTable.cpuAndMemory(of: proc.identity.pid)?.rssBytes ?? 0
-                llama.append(ProcSample(pid: proc.identity.pid, name: modelName,
-                                        path: proc.identity.path, cpuPct: 0, rssBytes: rss,
-                                        startSec: proc.identity.startSec,
-                                        startUsec: proc.identity.startUsec))
-            }
-        }
-        return SystemMetrics(
-            cpuPct: cpu,
-            gpuPct: gpu.pct,
-            gpuMemBytes: gpu.memBytes,
-            freeMemPct: mem.free,
-            memUsedPct: mem.used,
-            swapUsed: swap,
-            llama: llama,
-            colimaRunning: colimaActivity == .running,
-            colimaActivity: colimaActivity
-        )
+        return collectMetrics(snaps: ProcessTable.snapshot())
     }
     /// Available memory percentage only (no process scan); for quick CLI/engine checks.
     public func freeMemoryPercent() -> Int? {
@@ -83,12 +48,20 @@ public final class Sampler {
     public func samplePanel(limit: Int) -> (metrics: SystemMetrics, top: [ProcSample], topReset: Bool) {
         lock.lock()
         defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        let snaps = ProcessTable.snapshot()
+        let metrics = collectMetrics(snaps: snaps)
+        let top = topProcessesLocked(snaps: snaps, now: now, limit: limit)
+        return (metrics, top.rows, top.reset)
+    }
+    /// Shared metrics assembly for `sampleSystem` and `samplePanel` (caller must hold `lock`).
+    /// `snaps` is a single `ProcessTable.snapshot()`: local-model rows reuse the snapshot's
+    /// rssBytes and a process whose rusage is denied (other-user model) has no entry in either.
+    private func collectMetrics(snaps: [ProcEntry]) -> SystemMetrics {
         let cpu = sampleCPU()
         let gpu = sampleGPU()
         let mem = sampleMemory()
         let swap = sampleSwap()
-        let now = ProcessInfo.processInfo.systemUptime
-        let snaps = ProcessTable.snapshot()
         var llama: [ProcSample] = []
         var colimaActivity = ColimaActivity.stopped
         for proc in snaps {
@@ -106,7 +79,7 @@ public final class Sampler {
                                         startSec: proc.startSec, startUsec: proc.startUsec))
             }
         }
-        let metrics = SystemMetrics(
+        return SystemMetrics(
             cpuPct: cpu,
             gpuPct: gpu.pct,
             gpuMemBytes: gpu.memBytes,
@@ -117,8 +90,6 @@ public final class Sampler {
             colimaRunning: colimaActivity == .running,
             colimaActivity: colimaActivity
         )
-        let top = topProcessesLocked(snaps: snaps, now: now, limit: limit)
-        return (metrics, top.rows, top.reset)
     }
     /// Caller must hold `lock`. Returns `reset: true` when the previous baseline was unusable
     /// (first call or a >15 s gap) so the UI can clear stale rows.
@@ -409,7 +380,10 @@ public final class Sampler {
             guard let value else { return nil }
             if let n = value as? NSNumber {
                 let v = n.doubleValue
-                guard v.isFinite, v >= 0, v <= Double(UInt64.max) else { return nil }
+                // 2^64 is exactly representable as a Double and Double(UInt64.max) rounds up to
+                // it, so an inclusive `<= Double(UInt64.max)` bound lets 2^64 through and
+                // UInt64(v) traps. Require strictly less than 2^64.
+                guard v.isFinite, v >= 0, v < 18_446_744_073_709_551_616.0 else { return nil }
                 return UInt64(v)
             }
             return nil
