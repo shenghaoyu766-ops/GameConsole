@@ -75,6 +75,61 @@ extension GameEngine {
         }
         return updated
     }
+    /// Outcome of merging one worker tick into the queue currently on disk.
+    enum WorkerCommit {
+        case saved(RestoreQueue)
+        case completed
+        case deleteFailed(RestoreQueue)
+        case saveFailed(RestoreQueue)
+        case stateOn
+        case stateOnQueueKept
+        case queueMissing
+        case queueUnreadable
+    }
+    /// Merges this tick's delta (removed/updated jobs, cleared colima/gateway flags) into the
+    /// queue currently on disk while holding the op lock, so items appended by the guard during
+    /// the worker's lock-free slow steps (colima, gateway, resume) are preserved instead of being
+    /// overwritten by a stale snapshot.
+    func commitWorkerTick(snapshot: RestoreQueue, removed: Set<String>, updated: [String: QueueJob],
+                          clearedColima: Bool, clearedGateway: Bool) -> WorkerCommit {
+        let fm = FileManager.default
+        if let state = JobStore.loadState(env), state.on {
+            return JobStore.deleteFile(env.queueFile) ? .stateOn : .stateOnQueueKept
+        }
+        guard fm.fileExists(atPath: env.queueFile.path) else { return .queueMissing }
+        guard let current = JobStore.loadQueue(env) else {
+            JobStore.deleteFile(env.queueBadFile)
+            try? fm.moveItem(at: env.queueFile, to: env.queueBadFile)
+            return .queueUnreadable
+        }
+        let snapshotIDs = Set(snapshot.pending.map { $0.id })
+        var merged: [QueueJob] = []
+        var seen = Set<String>()
+        for job in current.pending.sorted(by: { $0.order < $1.order }) {
+            if snapshotIDs.contains(job.id) && removed.contains(job.id) { continue }
+            let record: QueueJob
+            if snapshotIDs.contains(job.id), let upd = updated[job.id] {
+                record = upd
+            } else {
+                record = job
+            }
+            if seen.insert(record.id).inserted { merged.append(record) }
+        }
+        let newColima = current.colimaPending && !(clearedColima && snapshot.colimaPending)
+        let newGateway = current.gatewayPending && !(clearedGateway && snapshot.gatewayPending)
+        let stamp = Date().timeIntervalSince1970
+        if merged.isEmpty && !newColima && !newGateway {
+            if JobStore.deleteFile(env.queueFile) { return .completed }
+            let empty = RestoreQueue(version: 2, started: current.started, lastTick: stamp,
+                                     colimaPending: newColima, pending: [], gatewayPending: newGateway)
+            return .deleteFailed(empty)
+        }
+        let newQueue = RestoreQueue(version: 2, started: current.started, lastTick: stamp,
+                                    colimaPending: newColima, pending: merged,
+                                    gatewayPending: newGateway)
+        if JobStore.saveQueue(env, newQueue) { return .saved(newQueue) }
+        return .saveFailed(newQueue)
+    }
     /// Long-running queue worker (launched as `game-mode --restore-worker`).
     public func runRestoreWorker() -> Int32 {
         ensureStateDir()
@@ -92,28 +147,47 @@ extension GameEngine {
         JobStore.queueLog(env, "worker start")
         while true {
             // Only a readable state with on == true means game mode was re-enabled.
-            let snapshot = withRestoreOpLock { () -> (GameState?, Bool, RestoreQueue?) in
+            let snapshot = withRestoreOpLock { () -> (state: GameState?, exists: Bool, queue: RestoreQueue?, dropped: Bool) in
                 let state = JobStore.loadState(env)
                 let exists = fm.fileExists(atPath: env.queueFile.path)
                 let queue = exists ? JobStore.loadQueue(env) : nil
+                var dropped = true
                 if let state, state.on {
-                    JobStore.deleteFile(env.queueFile)
+                    dropped = JobStore.deleteFile(env.queueFile)
                 }
-                return (state, exists, queue)
+                return (state, exists, queue, dropped)
             }
-            if let state = snapshot.0, state.on {
-                JobStore.queueLog(env, "game mode re-enabled; dropping the restore queue")
+            if let state = snapshot.state, state.on {
+                if snapshot.dropped {
+                    JobStore.queueLog(env, "game mode re-enabled; dropping the restore queue")
+                } else {
+                    JobStore.queueLog(env, "game mode re-enabled; could not remove the restore queue")
+                }
                 return 0
             }
-            guard snapshot.1 else { return 0 }
-            guard var queue = snapshot.2 else {
-                withRestoreOpLock {
+            guard snapshot.exists else { return 0 }
+            var queue: RestoreQueue
+            if let q = snapshot.queue {
+                queue = q
+            } else {
+                // Re-read under the op lock: the queue file may have been replaced with a valid one.
+                let recovered: RestoreQueue? = withRestoreOpLock {
+                    if let fresh = JobStore.loadQueue(env) { return fresh }
                     JobStore.deleteFile(env.queueBadFile)
                     try? fm.moveItem(at: env.queueFile, to: env.queueBadFile)
+                    return nil
                 }
-                JobStore.queueLog(env, "queue unreadable; moved to game-mode-restore.bad")
-                return 0
+                guard let fresh = recovered else {
+                    JobStore.queueLog(env, "queue unreadable; moved to game-mode-restore.bad")
+                    return 0
+                }
+                queue = fresh
             }
+            let snapshotQueue = queue
+            var removedIDs: Set<String> = []
+            var updatedJobs: [String: QueueJob] = [:]
+            var clearedGateway = false
+            var clearedColima = false
             let loopNow = Date().timeIntervalSince1970
             let gap = loopNow - queue.lastTick
             if gap > Self.sleepGapThreshold {
@@ -125,12 +199,15 @@ extension GameEngine {
                 switch HermesGateway.resume(env) {
                 case .resumed:
                     queue.gatewayPending = false
+                    clearedGateway = true
                     JobStore.queueLog(env, "resume Hermes gateway (launchd) ok")
                 case .alreadyRunning:
                     queue.gatewayPending = false
+                    clearedGateway = true
                     JobStore.queueLog(env, "skip  Hermes gateway (already running)")
                 case .notManaged:
                     queue.gatewayPending = false
+                    clearedGateway = true
                     JobStore.queueLog(env, "warn  Hermes gateway service not found; dropping gateway from queue")
                 case .failed:
                     JobStore.queueLog(env, "Hermes gateway: not up yet, retrying next tick")
@@ -144,12 +221,14 @@ extension GameEngine {
                     }
                     if ProcessRunner.colimaStatus(env) == 0 {
                         queue.colimaPending = false
+                        clearedColima = true
                         JobStore.queueLog(env, "colima: up")
                     } else {
                         JobStore.queueLog(env, "colima: not up yet, retrying next tick")
                     }
                 } else {
                     queue.colimaPending = false
+                    clearedColima = true
                     JobStore.queueLog(env, "warn  colima not installed; dropping colima from queue")
                 }
             }
@@ -160,29 +239,54 @@ extension GameEngine {
             let dueJobs = queue.pending.filter { $0.due <= dueNow }.sorted { $0.order < $1.order }
             var remaining = queue.pending.filter { $0.due > dueNow }
             for job in dueJobs {
+                let result: QueueJob?
                 if ProviderHook.isProviderJob(job.id) {
-                    if let updated = workerHandleDueJob(job, jobs: [], now: Date().timeIntervalSince1970) {
-                        remaining.append(updated)
-                    }
+                    result = workerHandleDueJob(job, jobs: [], now: Date().timeIntervalSince1970)
                 } else if let jobs {
-                    if let updated = workerHandleDueJob(job, jobs: jobs, now: Date().timeIntervalSince1970) {
-                        remaining.append(updated)
-                    }
+                    result = workerHandleDueJob(job, jobs: jobs, now: Date().timeIntervalSince1970)
                 } else {
-                    remaining.append(job)
+                    result = job
+                }
+                if let next = result {
+                    remaining.append(next)
+                    if next != job { updatedJobs[next.id] = next }
+                } else {
+                    removedIDs.insert(job.id)
                 }
             }
             if jobs == nil { JobStore.queueLog(env, "jobs.json unreadable; retrying") }
             remaining.sort { $0.order < $1.order }
             queue.pending = remaining
             queue.lastTick = Date().timeIntervalSince1970
-            if queue.pending.isEmpty && !queue.colimaPending && !queue.gatewayPending {
-                withRestoreOpLock { JobStore.deleteFile(env.queueFile) }
+            let commit = withRestoreOpLock {
+                commitWorkerTick(snapshot: snapshotQueue, removed: removedIDs, updated: updatedJobs,
+                                 clearedColima: clearedColima, clearedGateway: clearedGateway)
+            }
+            switch commit {
+            case .stateOn:
+                JobStore.queueLog(env, "game mode re-enabled; dropping the restore queue")
+                return 0
+            case .stateOnQueueKept:
+                JobStore.queueLog(env, "game mode re-enabled; could not remove the restore queue")
+                return 0
+            case .queueMissing:
+                return 0
+            case .queueUnreadable:
+                JobStore.queueLog(env, "queue unreadable; moved to game-mode-restore.bad")
+                return 0
+            case .completed:
                 JobStore.queueLog(env, "queue complete")
                 return 0
-            }
-            if !withRestoreOpLock({ JobStore.saveQueue(env, queue) }) {
+            case .deleteFailed(let merged):
+                JobStore.queueLog(env, "could not remove restore queue; retrying")
+                queue = merged
+                Thread.sleep(forTimeInterval: 0.2)
+                continue
+            case .saveFailed(let merged):
                 JobStore.queueLog(env, "could not save restore queue; retrying")
+                queue = merged
+            case .saved(let merged):
+                queue = merged
             }
             let t = Date().timeIntervalSince1970
             var sleepTime = 15.0
