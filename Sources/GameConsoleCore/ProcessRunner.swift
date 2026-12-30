@@ -42,6 +42,46 @@ enum ProcessRunner {
             }
         }
     }
+    // MARK: - Active synchronous children
+    private static let syncLock = NSLock()
+    private static var activeSync: [Int32: Process] = [:]
+    private static func registerSync(_ process: Process) {
+        syncLock.lock()
+        activeSync[process.processIdentifier] = process
+        syncLock.unlock()
+    }
+    private static func unregisterSync(_ pid: Int32) {
+        syncLock.lock()
+        activeSync[pid] = nil
+        syncLock.unlock()
+    }
+    /// pids of synchronous child processes currently running (hooks, hermes, colima, ...).
+    static func activeSyncChildPIDs() -> [Int32] {
+        syncLock.lock()
+        defer { syncLock.unlock() }
+        return Array(activeSync.keys)
+    }
+    /// Cancel every active synchronous child and wait until they are confirmed gone.
+    /// Sends SIGTERM first, escalates to SIGKILL after `grace`, and returns true only when no
+    /// registered child is still running.
+    @discardableResult
+    static func cancelActiveSyncChildren(grace: TimeInterval = 1.0) -> Bool {
+        syncLock.lock()
+        let processes = Array(activeSync.values)
+        syncLock.unlock()
+        guard !processes.isEmpty else { return true }
+        for p in processes where p.isRunning { kill(p.processIdentifier, SIGTERM) }
+        let termDeadline = Date().addingTimeInterval(grace)
+        while Date() < termDeadline && processes.contains(where: { $0.isRunning }) {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        for p in processes where p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        let killDeadline = Date().addingTimeInterval(1.0)
+        while Date() < killDeadline && processes.contains(where: { $0.isRunning }) {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return !processes.contains(where: { $0.isRunning })
+    }
     /// Resolve a command exactly like availability detection does (`HermesEnv.resolveCommand`):
     /// path-like values expand `~` and must be executable; bare names are searched in PATH only.
     /// Returns nil instead of falling back to a relative (cwd) path.
@@ -71,6 +111,9 @@ enum ProcessRunner {
         } catch {
             return RunResult(status: 127, output: "failed to launch \(exe): \(error.localizedDescription)")
         }
+        let childPID = process.processIdentifier
+        registerSync(process)
+        defer { unregisterSync(childPID) }
         let reader = pipe.fileHandleForReading
         DispatchQueue.global(qos: .utility).async {
             box.set(reader.readDataToEndOfFile())

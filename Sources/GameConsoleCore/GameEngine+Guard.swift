@@ -8,9 +8,24 @@ extension GameEngine {
     /// Long-running event loop (launched as `game-mode --guard`). Never returns.
     public func runGuard() -> Int32 {
         ensureStateDir()
-        guard let lock = FileLock(path: env.guardLockFile) else { return 0 }
-        guard lock.lockNonBlocking() else { return 0 }
-        lock.writePID(String(getpid()))
+        let opened = FileLock.openLockState(path: env.guardLockFile)
+        guard let lock = opened.lock else {
+            JobStore.actionLog(env, ["guard: cannot open guard lock: \(String(cString: strerror(opened.errno)))"])
+            return 1
+        }
+        switch lock.lockNonBlockingState() {
+        case .acquired:
+            break
+        case .busy:
+            return 0 // another guard is already watching
+        case .error:
+            JobStore.actionLog(env, ["guard: guard lock error: \(String(cString: strerror(errno)))"])
+            return 1
+        }
+        guard lock.writePID(String(getpid())) else {
+            JobStore.actionLog(env, ["guard: could not write guard pid"])
+            return 1
+        }
         if guardSyncOnce() {
             lock.release()
             return 0

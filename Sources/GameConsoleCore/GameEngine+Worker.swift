@@ -7,14 +7,29 @@ extension GameEngine {
     static let sleepGapThreshold: Double = 90
     static let maxResumeAttempts = 6
     /// Acquire the operation lock only for file critical sections. A busy lock is retried without
-    /// holding it, so slow gateway, colima, and Hermes work never blocks turn on/off.
-    func withRestoreOpLock<T>(_ body: () -> T) -> T {
+    /// holding it, so slow gateway, colima, and Hermes work never blocks turn on/off. A permanent
+    /// error (op.lock is a directory, permission denied, ...) is logged and returns nil so the
+    /// worker exits non-zero while keeping the restore queue intact.
+    func withRestoreOpLock<T>(_ body: () -> T) -> T? {
         while true {
-            if let lock = FileLock(path: env.opLockFile), lock.lockNonBlocking() {
+            let opened = FileLock.openLockState(path: env.opLockFile)
+            guard let lock = opened.lock else {
+                JobStore.queueLog(env, "cannot open operation lock \(env.opLockFile.path): \(String(cString: strerror(opened.errno))); exiting")
+                return nil
+            }
+            switch lock.lockNonBlockingState() {
+            case .acquired:
                 defer { lock.release() }
                 return body()
+            case .busy:
+                lock.release()
+                Thread.sleep(forTimeInterval: 0.05)
+            case .error:
+                let err = errno
+                JobStore.queueLog(env, "operation lock error on \(env.opLockFile.path): \(String(cString: strerror(err))); exiting")
+                lock.release()
+                return nil
             }
-            Thread.sleep(forTimeInterval: 0.05)
         }
     }
     /// Re-stagger every remaining job after a sleep gap: due = now + base * (i + 1), attempts reset.
@@ -130,24 +145,84 @@ extension GameEngine {
         if JobStore.saveQueue(env, newQueue) { return .saved(newQueue) }
         return .saveFailed(newQueue)
     }
+    // MARK: - Worker stop request (SIGTERM handler for the real worker process)
+    private static let workerStopLock = NSLock()
+    private static var workerStopFlag = false
+    static func requestWorkerStop() {
+        workerStopLock.lock()
+        workerStopFlag = true
+        workerStopLock.unlock()
+    }
+    static func workerStopRequested() -> Bool {
+        workerStopLock.lock()
+        defer { workerStopLock.unlock() }
+        return workerStopFlag
+    }
+    static func clearWorkerStopRequest() {
+        workerStopLock.lock()
+        workerStopFlag = false
+        workerStopLock.unlock()
+    }
+    /// Sleep up to `seconds` but wake early (bounded by 50 ms slices) when a stop was requested.
+    static func workerSleep(_ seconds: TimeInterval) {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !workerStopRequested() {
+            let left = deadline.timeIntervalSinceNow
+            if left <= 0 { return }
+            Thread.sleep(forTimeInterval: min(0.05, left))
+        }
+    }
     /// Long-running queue worker (launched as `game-mode --restore-worker`).
     public func runRestoreWorker() -> Int32 {
         ensureStateDir()
-        guard let lock = FileLock(path: env.workerLockFile) else { return 0 }
+        let openedWorker = FileLock.openLockState(path: env.workerLockFile)
+        guard let lock = openedWorker.lock else {
+            JobStore.queueLog(env, "cannot open worker lock \(env.workerLockFile.path): \(String(cString: strerror(openedWorker.errno))); exiting")
+            return 1
+        }
         // A quick retry avoids losing the worker to a momentary probe/lock race.
         var acquired = false
         for _ in 0..<4 {
-            if lock.lockNonBlocking() { acquired = true; break }
-            Thread.sleep(forTimeInterval: 0.25)
+            switch lock.lockNonBlockingState() {
+            case .acquired:
+                acquired = true
+            case .busy:
+                Thread.sleep(forTimeInterval: 0.25)
+            case .error:
+                let err = errno
+                JobStore.queueLog(env, "worker lock error on \(env.workerLockFile.path): \(String(cString: strerror(err))); exiting")
+                lock.release()
+                return 1
+            }
+            if acquired { break }
         }
         guard acquired else { return 0 }
-        lock.writePID(String(getpid()))
+        guard lock.writePID(String(getpid())) else {
+            JobStore.queueLog(env, "could not write worker pid; exiting")
+            return 1
+        }
         defer { lock.release() }
+        Self.clearWorkerStopRequest()
+        var signalSources: [DispatchSourceSignal] = []
+        if ProcessInfo.processInfo.arguments.contains("--restore-worker") {
+            for sig in [SIGTERM, SIGINT] {
+                signal(sig, SIG_IGN)
+                let source = DispatchSource.makeSignalSource(signal: sig, queue: .global())
+                source.setEventHandler {
+                    Self.requestWorkerStop()
+                    _ = ProcessRunner.cancelActiveSyncChildren(grace: 0.5)
+                }
+                source.resume()
+                signalSources.append(source)
+            }
+        }
+        defer { signalSources.forEach { $0.cancel() } }
         let fm = FileManager.default
         JobStore.queueLog(env, "worker start")
         while true {
+            if Self.workerStopRequested() { return 0 }
             // Only a readable state with on == true means game mode was re-enabled.
-            let snapshot = withRestoreOpLock { () -> (state: GameState?, exists: Bool, queue: RestoreQueue?, dropped: Bool) in
+            guard let snapshot = withRestoreOpLock({ () -> (state: GameState?, exists: Bool, queue: RestoreQueue?, dropped: Bool) in
                 let state = JobStore.loadState(env)
                 let exists = fm.fileExists(atPath: env.queueFile.path)
                 let queue = exists ? JobStore.loadQueue(env) : nil
@@ -156,7 +231,7 @@ extension GameEngine {
                     dropped = JobStore.deleteFile(env.queueFile)
                 }
                 return (state, exists, queue, dropped)
-            }
+            }) else { return 1 }
             if let state = snapshot.state, state.on {
                 if snapshot.dropped {
                     JobStore.queueLog(env, "game mode re-enabled; dropping the restore queue")
@@ -171,13 +246,14 @@ extension GameEngine {
                 queue = q
             } else {
                 // Re-read under the op lock: the queue file may have been replaced with a valid one.
-                let recovered: RestoreQueue? = withRestoreOpLock {
+                let recovered: RestoreQueue?? = withRestoreOpLock {
                     if let fresh = JobStore.loadQueue(env) { return fresh }
                     JobStore.deleteFile(env.queueBadFile)
                     try? fm.moveItem(at: env.queueFile, to: env.queueBadFile)
                     return nil
                 }
-                guard let fresh = recovered else {
+                guard let recoveredInner = recovered else { return 1 }
+                guard let fresh = recoveredInner else {
                     JobStore.queueLog(env, "queue unreadable; moved to game-mode-restore.bad")
                     return 0
                 }
@@ -258,10 +334,10 @@ extension GameEngine {
             remaining.sort { $0.order < $1.order }
             queue.pending = remaining
             queue.lastTick = Date().timeIntervalSince1970
-            let commit = withRestoreOpLock {
+            guard let commit = withRestoreOpLock({
                 commitWorkerTick(snapshot: snapshotQueue, removed: removedIDs, updated: updatedJobs,
                                  clearedColima: clearedColima, clearedGateway: clearedGateway)
-            }
+            }) else { return 1 }
             switch commit {
             case .stateOn:
                 JobStore.queueLog(env, "game mode re-enabled; dropping the restore queue")
@@ -293,7 +369,7 @@ extension GameEngine {
             if let nextDue = queue.pending.map({ $0.due }).min() {
                 sleepTime = min(15.0, max(0.5, nextDue - t))
             }
-            Thread.sleep(forTimeInterval: sleepTime)
+            Self.workerSleep(sleepTime)
         }
     }
 }

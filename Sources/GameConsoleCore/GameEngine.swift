@@ -55,6 +55,29 @@ public final class GameEngine {
               !workerRunning() else { return false }
         return ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env) > 0
     }
+    // MARK: - Worker spawn
+    enum WorkerSpawnResult: Equatable {
+        /// The worker process could not be created (invalid executable, spawn failure).
+        case failed
+        /// A process was created but it has not (yet) confirmed ownership of the worker role lock.
+        case started(pid: pid_t)
+        /// The worker acquired the role lock and wrote its pid: it is actually ready.
+        case ready(pid: pid_t)
+    }
+    /// Spawn the restore worker and distinguish "process created" from "worker is ready"
+    /// (role lock held with a valid pid). Never reports `.ready` just because spawn returned a pid.
+    @discardableResult
+    func spawnRestoreWorkerAndConfirm(timeout: TimeInterval = 0.6) -> WorkerSpawnResult {
+        let pid = ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env)
+        guard pid > 0 else { return .failed }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if workerRunning() { return .ready(pid: pid) }
+            if !ProcessTable.isRunning(pid) { return .started(pid: pid) }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        return workerRunning() ? .ready(pid: pid) : .started(pid: pid)
+    }
     // MARK: - Turn on
     public func turnOn(dryRun: Bool = false, progress: ((ProgressStage) -> Void)? = nil) -> ActionResult {
         withOpLock(dryRun: dryRun) {
@@ -1025,8 +1048,16 @@ public final class GameEngine {
         workerLockState() == .free
     }
     func readPID(_ url: URL) -> Int32? {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        return Int32(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard let data = try? Data(contentsOf: url),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        // Require one complete, valid record: digits with an optional single trailing newline.
+        // Rejects garbage, partial/multiple lines and whitespace-padded data.
+        var body = text
+        if body.hasSuffix("\n") { body.removeLast() }
+        guard !body.isEmpty, body.count <= 10,
+              body.unicodeScalars.allSatisfy({ $0.value >= 48 && $0.value <= 57 }),
+              let value = Int32(body), value > 1 else { return nil }
+        return value
     }
     /// Liveness check that never takes the worker's lock (which could make it exit on startup).
     /// A lock file that cannot be probed is treated as busy (safe side).
@@ -1058,9 +1089,28 @@ public final class GameEngine {
         guard ProcessTable.matches(identity) else { return false }
         return ProcessTable.arguments(of: identity.pid).contains(role)
     }
+    /// Live processes in `pgid` that were started at or after the worker's own start time
+    /// (`workerStart`). Used to confirm that no orphaned synchronous child (e.g. a hook that
+    /// ignores SIGTERM) survives after the worker lock was released.
+    func liveProcessGroupMembers(pgid: Int32, workerStart: ProcessTable.ProcIdentity?) -> [ProcessTable.ProcIdentity] {
+        let me = getpid()
+        var out: [ProcessTable.ProcIdentity] = []
+        for pid in ProcessTable.allPIDs() where pid > 1 && pid != me {
+            guard ProcessTable.processGroup(of: pid) == pgid,
+                  let id = ProcessTable.identity(of: pid), ProcessTable.matches(id) else { continue }
+            if let workerStart {
+                if id.startSec < workerStart.startSec { continue }
+                if id.startSec == workerStart.startSec && id.startUsec < workerStart.startUsec { continue }
+            }
+            out.append(id)
+        }
+        return out
+    }
     /// Kill a running restore worker (its whole process group, so orphaned hermes/colima children
     /// die too) and wait for its lock. Retries briefly if the worker holds the lock before its
-    /// PID has been written, and never signals a process that is not our worker.
+    /// PID has been written, and never signals a process that is not our worker. Success also
+    /// requires that no process in the worker's process group is still alive: a child that
+    /// ignores SIGTERM keeps the group alive after the worker lock was released.
     @discardableResult
     func stopWorker(waitUpTo: TimeInterval = 1.5) -> Bool {
         let initial = workerLockState()
@@ -1088,28 +1138,51 @@ public final class GameEngine {
             // No verifiable worker pid yet: only report success when the lock really is free.
             return workerLockState() == .free
         }
-        kill(-target.pid, SIGTERM)
+        let isGroupLeader = ProcessTable.processGroup(of: target.pid) == target.pid
+        func stopped() -> Bool {
+            guard workerLockState() == .free else { return false }
+            guard isGroupLeader else { return true }
+            return liveProcessGroupMembers(pgid: target.pid, workerStart: target.identity).isEmpty
+        }
+        func killGroup(_ signal: Int32) {
+            if isGroupLeader { kill(-target.pid, signal) }
+        }
+        killGroup(SIGTERM)
         kill(target.pid, SIGTERM)
         let deadline = Date().addingTimeInterval(waitUpTo)
         while Date() < deadline {
-            let state = workerLockState()
-            if state == .free { return true }
-            if state == .error { return false }
+            if stopped() { return true }
+            if workerLockState() == .error { return false }
             Thread.sleep(forTimeInterval: 0.05)
         }
+        if stopped() { return true }
         let afterWait = workerLockState()
-        if afterWait == .free { return true }
         if afterWait == .error { return false }
+        if afterWait == .free {
+            // The worker exited on SIGTERM but a synchronous child in its group survived:
+            // confirm/kill the verified group members before declaring the worker stopped.
+            let survivors = isGroupLeader
+                ? liveProcessGroupMembers(pgid: target.pid, workerStart: target.identity) : []
+            if survivors.isEmpty { return true }
+            for member in survivors where ProcessTable.matches(member) {
+                kill(member.pid, SIGKILL)
+            }
+            let hardDeadline = Date().addingTimeInterval(0.5)
+            while Date() < hardDeadline {
+                if stopped() { return true }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            return stopped()
+        }
         // Escalate only when the pid is still the exact worker process we signalled: a reused
         // pid (old worker exited, unrelated process took its pid) must never be killed.
         if isSameRoleProcess(target.identity, role: "--restore-worker") {
-            kill(-target.pid, SIGKILL)
+            killGroup(SIGKILL)
             kill(target.pid, SIGKILL)
             let hardDeadline = Date().addingTimeInterval(0.5)
             while Date() < hardDeadline {
-                let state = workerLockState()
-                if state == .free { return true }
-                if state == .error { return false }
+                if stopped() { return true }
+                if workerLockState() == .error { return false }
                 Thread.sleep(forTimeInterval: 0.05)
             }
         } else if let live = validRolePID(env.workerLockFile, role: "--restore-worker"),
@@ -1117,16 +1190,29 @@ public final class GameEngine {
                   isSameRoleProcess(liveID, role: "--restore-worker") {
             // A fresh worker took the lock while the old one exited: signal it once (identity was
             // verified just now), never escalate against a process we did not capture.
-            kill(-live, SIGTERM)
+            if ProcessTable.processGroup(of: live) == live { kill(-live, SIGTERM) }
             kill(live, SIGTERM)
             let retryDeadline = Date().addingTimeInterval(min(waitUpTo, 0.5))
             while Date() < retryDeadline {
-                let state = workerLockState()
-                if state == .free { return true }
-                if state == .error { return false }
+                if stopped() { return true }
+                if workerLockState() == .error { return false }
                 Thread.sleep(forTimeInterval: 0.05)
             }
         }
-        return workerLockState() == .free
+        // Final confirmation: lock free AND (for a group leader) no surviving group members.
+        if stopped() { return true }
+        if workerLockState() == .free, isGroupLeader {
+            let survivors = liveProcessGroupMembers(pgid: target.pid, workerStart: target.identity)
+            if !survivors.isEmpty {
+                for member in survivors where ProcessTable.matches(member) { kill(member.pid, SIGKILL) }
+                let hardDeadline = Date().addingTimeInterval(0.5)
+                while Date() < hardDeadline {
+                    if stopped() { return true }
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+            }
+            return stopped()
+        }
+        return workerLockState() == .free && stopped()
     }
 }

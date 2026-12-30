@@ -159,6 +159,12 @@ enum ProcessTable {
         let rc = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
         return rc > 0 ? Int32(info.pbi_ppid) : 0
     }
+    static func processGroup(of pid: Int32) -> Int32? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let rc = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        return rc > 0 ? Int32(info.pbi_pgid) : nil
+    }
     /// Self plus the parent chain (never targeted by optional graceful agent quit).
     static func ancestorPIDs() -> Set<Int32> {
         var out: Set<Int32> = [getpid()]

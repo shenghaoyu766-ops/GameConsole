@@ -16,6 +16,86 @@ final class HelperTests: GameConsoleTestCase {
         XCTAssertEqual(output, expected)
     }
 
+    // MARK: P2: writePID/readPID must not leave a truncated or garbage pid record
+
+    func testWritePIDHandlesEINTRThenSucceeds() throws {
+        let fixture = try makeFixture(colima: false)
+        let lock = try XCTUnwrap(FileLock(path: fixture.env.workerLockFile))
+        var attempts = 0
+        FileLock.testWrite = { fd, pointer, count in
+            attempts += 1
+            if attempts == 1 {
+                errno = EINTR
+                return -1
+            }
+            return write(fd, pointer, count)
+        }
+        defer { FileLock.testWrite = nil }
+        XCTAssertTrue(lock.writePID("4321"))
+        XCTAssertEqual(attempts, 2, "EINTR must be retried, not treated as failure")
+        XCTAssertEqual(try String(contentsOf: fixture.env.workerLockFile, encoding: .utf8), "4321\n")
+        lock.release()
+    }
+
+    func testWritePIDFailsAndReleasesLockOnZeroWriteShortWriteAndTruncateFailure() throws {
+        let fixture = try makeFixture(colima: false)
+        defer {
+            FileLock.testWrite = nil
+            FileLock.testTruncate = nil
+        }
+
+        // Zero write: reported as failure, lock released.
+        let zeroLock = try XCTUnwrap(FileLock(path: fixture.env.workerLockFile))
+        XCTAssertTrue(zeroLock.lockNonBlocking())
+        FileLock.testWrite = { _, _, _ in 0 }
+        XCTAssertFalse(zeroLock.writePID("77"))
+        XCTAssertEqual(FileLock.probeState(path: fixture.env.workerLockFile), .free,
+                       "lock must be released when the pid cannot be written")
+        FileLock.testWrite = nil
+
+        // Short write followed by ENOSPC: still a failure, lock released.
+        let shortLock = try XCTUnwrap(FileLock(path: fixture.env.workerLockFile))
+        XCTAssertTrue(shortLock.lockNonBlocking())
+        var calls = 0
+        FileLock.testWrite = { _, _, _ in
+            calls += 1
+            if calls == 1 { return 2 }
+            errno = ENOSPC
+            return -1
+        }
+        XCTAssertFalse(shortLock.writePID("12345"))
+        XCTAssertEqual(calls, 2, "a partial write must be completed before reporting failure")
+        XCTAssertEqual(FileLock.probeState(path: fixture.env.workerLockFile), .free)
+        FileLock.testWrite = nil
+
+        // Truncation failure: reported as failure and lock released.
+        let truncLock = try XCTUnwrap(FileLock(path: fixture.env.workerLockFile))
+        XCTAssertTrue(truncLock.lockNonBlocking())
+        FileLock.testTruncate = { _ in -1 }
+        XCTAssertFalse(truncLock.writePID("99"))
+        XCTAssertEqual(FileLock.probeState(path: fixture.env.workerLockFile), .free)
+        FileLock.testTruncate = nil
+
+        // A fresh lock can still be taken after those failures.
+        let fresh = try XCTUnwrap(FileLock(path: fixture.env.workerLockFile))
+        XCTAssertTrue(fresh.lockExclusive(timeout: 0.2))
+        fresh.release()
+    }
+
+    func testReadPIDRequiresACompleteValidRecord() throws {
+        let fixture = try makeFixture(colima: false)
+        let engine = fixture.engine
+        let url = fixture.env.workerLockFile
+        try "12345\n".write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertEqual(engine.readPID(url), 12345)
+        try "12345".write(to: url, atomically: true, encoding: .utf8)
+        XCTAssertEqual(engine.readPID(url), 12345)
+        for bad in ["", " 12345\n", "12345 \n", "12345\n678", "12x", "0\n", "1\n", "99999999999999\n", "-5\n"] {
+            try bad.write(to: url, atomically: true, encoding: .utf8)
+            XCTAssertNil(engine.readPID(url), "must reject malformed pid record: \(bad.debugDescription)")
+        }
+    }
+
     // MARK: Sampler pure helpers
 
     func testPerProcessCPUPercentMath() {

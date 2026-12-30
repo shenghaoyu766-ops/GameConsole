@@ -19,11 +19,28 @@ final class FileLock {
     private var fd: Int32
     private let path: URL
     init?(path: URL) {
+        let opened = Self.openState(path: path)
+        guard opened.fd >= 0 else { return nil }
+        self.fd = opened.fd
+        self.path = path
+    }
+    init(fd: Int32, path: URL) {
+        self.fd = fd
+        self.path = path
+    }
+    /// Opens (creating if needed) a lock file and returns its descriptor plus errno on failure.
+    static func openState(path: URL) -> (fd: Int32, errno: Int32) {
         ensureDirectory(path.deletingLastPathComponent())
         let f = open(path.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        guard f >= 0 else { return nil }
-        self.fd = f
-        self.path = path
+        return f >= 0 ? (f, 0) : (-1, errno)
+    }
+    /// Opens a lock file as a ready `FileLock`, reporting the errno when the path cannot be
+    /// opened (directory, permission denied, ...). Callers use this to distinguish a transient
+    /// busy lock from a permanent open error instead of retrying forever.
+    static func openLockState(path: URL) -> (lock: FileLock?, errno: Int32) {
+        let opened = openState(path: path)
+        guard opened.fd >= 0 else { return (nil, opened.errno) }
+        return (FileLock(fd: opened.fd, path: path), 0)
     }
     deinit { release() }
     /// Poll for the exclusive lock every 50 ms until `timeout` seconds elapse.
@@ -37,18 +54,49 @@ final class FileLock {
             Thread.sleep(forTimeInterval: 0.05)
         }
     }
+    /// Outcome of a single non-blocking lock attempt: `.busy` is a transient wait
+    /// (EWOULDBLOCK/EAGAIN/EINTR); `.error` is a permanent failure (bad fd, ...).
+    enum Attempt: Equatable {
+        case acquired
+        case busy
+        case error
+    }
     /// Try once to take the exclusive lock.
     func lockNonBlocking() -> Bool {
-        guard fd >= 0 else { return false }
-        return flock(fd, LOCK_EX | LOCK_NB) == 0
+        lockNonBlockingState() == .acquired
     }
-    /// Replace the file contents with `text` (used for pid files).
-    func writePID(_ text: String) {
-        guard fd >= 0 else { return }
-        _ = ftruncate(fd, 0)
-        _ = lseek(fd, 0, SEEK_SET)
+    func lockNonBlockingState() -> Attempt {
+        guard fd >= 0 else { return .error }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { return .acquired }
+        let err = errno
+        return (err == EWOULDBLOCK || err == EAGAIN || err == EINTR) ? .busy : .error
+    }
+    // Test-only fault injection points for the pid file writer. Never set in production code.
+    static var testTruncate: ((Int32) -> Int32)?
+    static var testSeek: ((Int32, off_t, Int32) -> off_t)?
+    static var testWrite: ((Int32, UnsafeRawPointer, Int) -> Int)?
+    /// Replace the file contents with `text` (used for pid files). Returns false and releases the
+    /// lock when truncation, positioning or any part of the write fails, so a caller can never
+    /// keep working with a truncated/garbage pid record (or a lock it thinks it still owns).
+    @discardableResult
+    func writePID(_ text: String) -> Bool {
+        guard fd >= 0 else { return false }
+        let truncated = Self.testTruncate?(fd) ?? ftruncate(fd, 0)
+        let sought = Self.testSeek?(fd, 0, SEEK_SET) ?? lseek(fd, 0, SEEK_SET)
+        guard truncated == 0, sought == 0 else {
+            release()
+            return false
+        }
         let bytes = Array((text + "\n").utf8)
-        _ = Self.writeAll(bytes) { pointer, count in write(fd, pointer, count) }
+        let ok = Self.writeAll(bytes) { pointer, count in
+            if let injected = Self.testWrite { return injected(fd, pointer, count) }
+            return write(fd, pointer, count)
+        }
+        if !ok {
+            release()
+            return false
+        }
+        return true
     }
     /// Write all bytes even when the underlying descriptor accepts only part of a buffer.
     @discardableResult

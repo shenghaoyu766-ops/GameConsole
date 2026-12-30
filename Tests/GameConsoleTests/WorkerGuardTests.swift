@@ -438,4 +438,209 @@ final class WorkerGuardTests: GameConsoleTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.env.queueFile.path))
         XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, true)
     }
+
+    // MARK: P2: worker lock permanent errors, parent started-vs-ready, child liveness
+
+    private func compile(_ source: String, named name: String, in fixture: TestFixture) throws -> String {
+        let src = fixture.root.appendingPathComponent("\(name).c")
+        let out = fixture.root.appendingPathComponent(name).path
+        try source.write(to: src, atomically: true, encoding: .utf8)
+        let cc = Process()
+        cc.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+        cc.arguments = ["-O0", "-x", "c", src.path, "-o", out]
+        try cc.run()
+        cc.waitUntilExit()
+        XCTAssertEqual(cc.terminationStatus, 0, "cc failed building \(name)")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: out)
+        return out
+    }
+
+    func testWorkerExitsNonZeroWhenOpLockIsDirectoryAndKeepsQueue() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([
+            jobFixture("a", "Alpha", enabled: false, state: "paused", pausedAt: "2026-12-18T20:00:00+08:00"),
+        ])
+        let now = Date().timeIntervalSince1970
+        let queue = RestoreQueue(version: 2, started: now, lastTick: now, colimaPending: false,
+                                 pending: [QueueJob(id: "a", name: "Alpha", order: 0, due: now - 1, attempts: 0)])
+        fixture.writeQueue(queue)
+        try FileManager.default.createDirectory(at: fixture.env.opLockFile, withIntermediateDirectories: true)
+
+        let rc = fixture.engine.runRestoreWorker()
+        XCTAssertNotEqual(rc, 0, "permanent op.lock error must exit non-zero")
+        XCTAssertEqual(JobStore.loadQueue(fixture.env), queue, "restore queue must be preserved")
+        XCTAssertTrue(fixture.queueLogText.contains("cannot open operation lock"), fixture.queueLogText)
+        XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, false, "no side effects on permanent error")
+    }
+
+    func testWorkerExitsNonZeroWhenWorkerLockIsDirectoryAndKeepsQueue() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([
+            jobFixture("a", "Alpha", enabled: false, state: "paused", pausedAt: "2026-12-18T20:00:00+08:00"),
+        ])
+        let now = Date().timeIntervalSince1970
+        let queue = RestoreQueue(version: 2, started: now, lastTick: now, colimaPending: false,
+                                 pending: [QueueJob(id: "a", name: "Alpha", order: 0, due: now - 1, attempts: 0)])
+        fixture.writeQueue(queue)
+        try FileManager.default.createDirectory(at: fixture.env.workerLockFile, withIntermediateDirectories: true)
+
+        let rc = fixture.engine.runRestoreWorker()
+        XCTAssertNotEqual(rc, 0, "unopenable role lock must exit non-zero")
+        XCTAssertEqual(JobStore.loadQueue(fixture.env), queue, "restore queue must be preserved")
+        XCTAssertTrue(fixture.queueLogText.contains("cannot open worker lock"), fixture.queueLogText)
+    }
+
+    func testWorkerContinuesAfterBriefOpLockContention() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([
+            jobFixture("a", "Alpha", enabled: false, state: "paused", pausedAt: "2026-12-18T20:00:00+08:00"),
+        ])
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(version: 2, started: now, lastTick: now, colimaPending: false,
+                                        pending: [QueueJob(id: "a", name: "Alpha", order: 0, due: now - 1, attempts: 0)]))
+        let holder = try XCTUnwrap(FileLock(path: fixture.env.opLockFile))
+        XCTAssertTrue(holder.lockExclusive(timeout: 0.2))
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { holder.release() }
+
+        let rc = runWorkerInBackground(fixture.engine, timeout: 15)
+        XCTAssertEqual(rc, 0, "a transient busy lock must be retried, not treated as fatal")
+        XCTAssertTrue(fixture.waitUntil(timeout: 3) { fixture.job("a")?["enabled"] as? Bool == true })
+        XCTAssertNil(JobStore.loadQueue(fixture.env))
+    }
+
+    func testSpawnRestoreWorkerDistinguishesFailedStartedAndReady() throws {
+        let fixture = try makeFixture(colima: false)
+        let missing = fixture.root.appendingPathComponent("missing-worker").path
+        XCTAssertEqual(GameEngine(env: fixture.env, selfExecutable: missing)
+                        .spawnRestoreWorkerAndConfirm(timeout: 0.2), .failed)
+
+        // The fixture self script exits immediately without taking the role lock: started != ready.
+        let scriptResult = fixture.engine.spawnRestoreWorkerAndConfirm(timeout: 0.3)
+        if case .ready = scriptResult {
+            XCTFail("a script that never takes the worker lock must not be reported ready: \(scriptResult)")
+        }
+        if case .started = scriptResult {} else { XCTFail("expected .started, got \(scriptResult)") }
+
+        let readyWorker = try compile("""
+        #include <sys/file.h>
+        #include <fcntl.h>
+        #include <unistd.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+        int main(void) {
+            const char *home = getenv("HERMES_HOME");
+            char path[4096];
+            snprintf(path, sizeof path, "%s/state/game-mode-restore.lock", home);
+            int fd = open(path, O_CREAT | O_RDWR, 0600);
+            if (fd < 0) return 3;
+            if (flock(fd, LOCK_EX | LOCK_NB) != 0) return 2;
+            char buf[32];
+            int n = snprintf(buf, sizeof buf, "%d\\n", getpid());
+            ftruncate(fd, 0);
+            write(fd, buf, n);
+            for (;;) pause();
+            return 0;
+        }
+        """, named: "fake-ready-worker", in: fixture)
+        let readyEngine = GameEngine(env: fixture.env, selfExecutable: readyWorker)
+        let result = readyEngine.spawnRestoreWorkerAndConfirm(timeout: 1.0)
+        guard case .ready(let pid) = result else {
+            XCTFail("expected .ready for a worker that took the lock, got \(result)")
+            return
+        }
+        XCTAssertEqual(readyEngine.workerLockState(), .busy)
+        kill(pid, SIGKILL)
+        _ = fixture.waitUntil(timeout: 2) { !ProcessTable.isRunning(pid) }
+    }
+
+    func testStopWorkerWaitsForTermIgnoringChildAndPreventsLateResult() throws {
+        let fixture = try makeFixture(colima: false)
+        let ready = fixture.root.appendingPathComponent("worker-child-ready")
+        let marker = fixture.root.appendingPathComponent("worker-child-marker")
+        let exe = try compile("""
+        #include <sys/file.h>
+        #include <fcntl.h>
+        #include <signal.h>
+        #include <unistd.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+        int main(void) {
+            setpgid(0, 0);
+            const char *home = getenv("HERMES_HOME");
+            char path[4096];
+            snprintf(path, sizeof path, "%s/state/game-mode-restore.lock", home);
+            int fd = open(path, O_CREAT | O_RDWR, 0600);
+            if (fd < 0) return 3;
+            if (flock(fd, LOCK_EX | LOCK_NB) != 0) return 2;
+            char buf[32];
+            int n = snprintf(buf, sizeof buf, "%d\\n", getpid());
+            ftruncate(fd, 0);
+            write(fd, buf, n);
+            pid_t child = fork();
+            if (child == 0) {
+                close(fd);
+                signal(SIGTERM, SIG_IGN);
+                signal(SIGINT, SIG_IGN);
+                const char *readyPath = getenv("GC_CHILD_READY");
+                const char *markerPath = getenv("GC_CHILD_MARKER");
+                FILE *f = fopen(readyPath, "w");
+                if (f) { fprintf(f, "%d %d\\n", getppid(), getpid()); fclose(f); }
+                usleep(500000);
+                FILE *m = fopen(markerPath, "w");
+                if (m) { fputs("late", m); fclose(m); }
+                _exit(0);
+            }
+            for (;;) pause();
+            return 0;
+        }
+        """, named: "fake-worker-with-child", in: fixture)
+        let worker = Process()
+        worker.executableURL = URL(fileURLWithPath: exe)
+        worker.arguments = ["--restore-worker"]
+        var env = ProcessInfo.processInfo.environment
+        env["HERMES_HOME"] = fixture.home.path
+        env["GC_CHILD_READY"] = ready.path
+        env["GC_CHILD_MARKER"] = marker.path
+        worker.environment = env
+        try worker.run()
+        defer {
+            if worker.isRunning { kill(worker.processIdentifier, SIGKILL) }
+            worker.waitUntilExit()
+        }
+        XCTAssertTrue(fixture.waitUntil(timeout: 3) {
+            FileManager.default.fileExists(atPath: ready.path)
+        }, "fake worker child must be running")
+        let parts = fixture.readText(ready).split(whereSeparator: { $0 == " " || $0 == "\n" }).compactMap { Int32($0) }
+        XCTAssertEqual(parts.count, 2, fixture.readText(ready))
+        let childPID = parts[1]
+        let engine = GameEngine(env: fixture.env, selfExecutable: exe)
+        XCTAssertTrue(engine.stopWorker(waitUpTo: 0.5),
+                      "stopWorker must kill the verified TERM-ignoring child before reporting success")
+        XCTAssertFalse(ProcessTable.isRunning(childPID), "child must be gone when stopWorker returns true")
+        Thread.sleep(forTimeInterval: 0.7)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path),
+                       "child must not be able to write a late result after stop")
+    }
+
+    func testCancelActiveSyncChildrenStopsTermIgnoringProcess() throws {
+        let fixture = try makeFixture(colima: false)
+        let marker = fixture.root.appendingPathComponent("late-result")
+        let script = fixture.root.appendingPathComponent("stubborn-hook.sh")
+        try "#!/bin/sh\ntrap '' TERM\nsleep 1\necho late > '\(marker.path)'\n"
+            .write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let done = DispatchSemaphore(value: 0)
+        let resultBox = LockedArray<RunResult>(repeating: RunResult(status: -1, output: ""), count: 1)
+        DispatchQueue.global().async {
+            resultBox.set(0, ProcessRunner.runAndWait(script.path, args: [], env: fixture.env, timeout: 5))
+            done.signal()
+        }
+        XCTAssertTrue(fixture.waitUntil(timeout: 3) { !ProcessRunner.activeSyncChildPIDs().isEmpty },
+                      "sync child must be registered")
+        XCTAssertTrue(ProcessRunner.cancelActiveSyncChildren(grace: 0.2),
+                      "cancel must confirm every registered child exited")
+        XCTAssertEqual(done.wait(timeout: .now() + 3), .success)
+        Thread.sleep(forTimeInterval: 1.1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "cancelled hook must not write a late result")
+    }
 }
