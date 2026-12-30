@@ -2,11 +2,136 @@ import Foundation
 import AppKit
 
 /// Optional graceful shutdown of local agent apps/CLIs (Settings → "Quit local agent apps",
-/// default off). Never force-kills and never touches our own process or its ancestors.
+/// default off). Never force-kills and never touches our own process, its ancestors or local
+/// model engines/servers (those belong to the model unload path only).
 enum AgentControl {
     struct ProcessTarget {
         let identity: ProcessTable.ProcIdentity
         let name: String
+    }
+
+    /// Interpreter executables that launch another program named in their arguments.
+    private static let runtimeNames: Set<String> = [
+        "node", "bun", "deno", "python", "python3", "sh", "bash", "zsh", "env", "ruby", "perl",
+    ]
+
+    static func isRuntimeName(_ lname: String) -> Bool {
+        runtimeNames.contains(lname) || lname.hasPrefix("python")
+    }
+
+    /// Interpreter flags that consume the next token as a value (`-m module`, `--require lib`).
+    private static func valueFlags(for lname: String) -> Set<String> {
+        if lname.hasPrefix("python") { return ["-m", "-W", "-X", "-Q", "--check-hash-based-pycs"] }
+        if ["node", "bun", "deno"].contains(lname) {
+            return ["-r", "--require", "--loader", "--import", "--experimental-loader",
+                    "--config", "--import-map", "--conditions", "--env-file"]
+        }
+        if lname == "ruby" { return ["-r", "-I", "-E", "-F", "-C", "-x"] }
+        if lname == "perl" { return ["-I", "-M", "-m"] }
+        if ["sh", "bash", "zsh"].contains(lname) { return ["-o", "+o"] }
+        return []
+    }
+
+    /// Interpreter flags whose value is inline code: there is no entry script to confirm.
+    private static func inlineCodeFlags(for lname: String) -> Set<String> {
+        if lname.hasPrefix("python") { return ["-c"] }
+        if ["sh", "bash", "zsh"].contains(lname) { return ["-c"] }
+        if ["node", "bun", "deno"].contains(lname) { return ["-e", "--eval", "-p", "--print"] }
+        if lname == "ruby" || lname == "perl" { return ["-e"] }
+        return []
+    }
+
+    private static func moduleEntry(_ module: String) -> String? {
+        let first = module.split(separator: ".").first.map(String.init) ?? module
+        return first.isEmpty ? nil : first
+    }
+
+    /// The entry argument of an interpreter argv (script path, module or command), or nil when
+    /// it cannot be confirmed (inline code, stdin, unparsable flags).
+    private static func entryArgument(name lname: String, args: [String]) -> String? {
+        let inline = inlineCodeFlags(for: lname)
+        let takesValue = valueFlags(for: lname)
+        let moduleFlag = lname.hasPrefix("python") ? "-m" : nil
+        var positionals: [String] = []
+        var i = 0
+        while i < args.count {
+            let tok = args[i]
+            if tok == "--" {
+                positionals = Array(args[(i + 1)...])
+                break
+            }
+            if !tok.hasPrefix("-") || tok == "-" {
+                positionals = Array(args[i...])
+                break
+            }
+            if inline.contains(tok) { return nil }
+            if !tok.hasPrefix("--") && tok.count > 2 {
+                // Clustered short flags (`-lc`, `-uc`): an inline-code flag means code, and a
+                // clustered python `-m` takes the next token as the module.
+                let flags = tok.dropFirst()
+                if flags.contains("c"), lname.hasPrefix("python") || ["sh", "bash", "zsh"].contains(lname) {
+                    return nil
+                }
+                if moduleFlag != nil, flags.contains("m") {
+                    return i + 1 < args.count ? moduleEntry(args[i + 1]) : nil
+                }
+            }
+            if tok == moduleFlag {
+                guard i + 1 < args.count else { return nil }
+                return moduleEntry(args[i + 1])
+            }
+            if takesValue.contains(tok) {
+                i += 2
+                continue
+            }
+            i += 1
+        }
+        guard var entry = positionals.first else { return nil }
+        if ["bun", "deno"].contains(lname), ["run", "x", "exec", "test"].contains(entry) {
+            guard let next = positionals.dropFirst().first(where: { !$0.hasPrefix("-") }) else { return nil }
+            entry = next
+        }
+        return entry
+    }
+
+    /// `env [-i] [NAME=VALUE...] command args...`: the command after the assignments is the entry
+    /// (unwrapped recursively when it is itself an interpreter).
+    private static func envEntries(_ rest: [String]) -> [String] {
+        var tokens = rest
+        while let head = tokens.first {
+            if head == "--" { tokens.removeFirst(); break }
+            if head == "-S" { return [] }
+            if head.hasPrefix("-") {
+                tokens.removeFirst()
+                if ["-u", "-C", "--unset", "--chdir"].contains(head), !tokens.isEmpty { tokens.removeFirst() }
+                continue
+            }
+            if let eq = head.firstIndex(of: "="), eq > head.startIndex, !head[..<eq].contains("/") {
+                tokens.removeFirst()
+                continue
+            }
+            break
+        }
+        guard let command = tokens.first else { return [] }
+        let base = ProcessTable.baseName(command)
+        if isRuntimeName(base.lowercased()), tokens.count > 1 {
+            return interpreterEntries(name: base.lowercased(), args: tokens)
+        }
+        return [base.lowercased()]
+    }
+
+    /// Basenames (lowercased) an interpreter process really runs, decided only from the entry
+    /// position of argv. Arguments outside that position never count: `python3 train.py
+    /// --output /work/codex` runs `train.py`, not `codex`.
+    static func interpreterEntries(name: String, args: [String]) -> [String] {
+        let lname = name.lowercased()
+        var rest = args
+        if let first = rest.first, ProcessTable.baseName(first).lowercased() == lname {
+            rest.removeFirst()
+        }
+        if lname == "env" { return envEntries(rest) }
+        guard let entry = entryArgument(name: lname, args: rest) else { return [] }
+        return [ProcessTable.baseName(entry).lowercased()]
     }
 
     static func appMatches(provider: AgentProvider, bundleID: String?, name: String?,
@@ -16,11 +141,20 @@ enum AgentControl {
         return [bundleID, name, executable].compactMap { $0?.lowercased() }.contains { needles.contains($0) }
     }
 
+    /// Shared matcher for quitTargets and tests: a process matches only when it is the CLI
+    /// itself (executable basename) or an interpreter whose entry argument is the CLI.
+    static func processMatches(needles: Set<String>, name: String, args: [String]) -> Bool {
+        guard !needles.isEmpty else { return false }
+        let lname = name.lowercased()
+        if needles.contains(lname) { return true }
+        guard isRuntimeName(lname) else { return false }
+        return interpreterEntries(name: lname, args: args).contains { needles.contains($0) }
+    }
+
     static func processMatches(provider: AgentProvider, name: String, args: [String]) -> Bool {
         guard provider.kind != "cloud", !provider.processes.isEmpty else { return false }
-        let needles = Set(provider.processes.map { $0.lowercased() })
-        if needles.contains(name.lowercased()) { return true }
-        return args.contains { needles.contains(ProcessTable.baseName($0).lowercased()) }
+        return processMatches(needles: Set(provider.processes.map { $0.lowercased() }),
+                              name: name, args: args)
     }
 
     static func quitTargets(_ providers: [AgentProvider],
@@ -52,22 +186,20 @@ enum AgentControl {
         }
         var processes: [ProcessTarget] = []
         let needles = Set(procProviders.flatMap { $0.processes.map { $0.lowercased() } })
-        let runtimes: Set<String> = ["node", "bun", "deno", "python", "python3", "sh", "bash", "zsh",
-                                     "env", "ruby", "perl"]
         if !needles.isEmpty {
             let appPIDs = Set(apps.map { $0.processIdentifier })
+            // Local model engines/servers belong to the model unload path only; optional agent
+            // quit must never SIGTERM them (e.g. unloadModels=false + quitAgentApps=true).
+            let modelIdentities = ProcessTable.localModelProcesses().map { $0.id }
             for p in ProcessTable.scanPaths() where p.pid > 1 && p.pid != own
                 && !ancestors.contains(p.pid) && !appPIDs.contains(p.pid) {
                 let lname = p.name.lowercased()
-                let direct = needles.contains(lname)
-                let isRuntime = runtimes.contains(lname) || lname.hasPrefix("python")
-                guard direct || isRuntime else { continue }
-                let matched = direct || ProcessTable.arguments(of: p.pid).contains {
-                    needles.contains(ProcessTable.baseName($0).lowercased())
-                }
-                if matched, let id = ProcessTable.identity(of: p.pid) {
-                    processes.append(ProcessTarget(identity: id, name: p.name))
-                }
+                guard needles.contains(lname) || isRuntimeName(lname) else { continue }
+                let args = needles.contains(lname) ? [] : ProcessTable.arguments(of: p.pid)
+                guard processMatches(needles: needles, name: p.name, args: args),
+                      let id = ProcessTable.identity(of: p.pid),
+                      !modelIdentities.contains(id) else { continue }
+                processes.append(ProcessTarget(identity: id, name: p.name))
             }
         }
         return (apps, processes)
