@@ -290,4 +290,247 @@ final class RegressionTests: GameConsoleTestCase {
         XCTAssertEqual(queue.pending.map { $0.id }, ["a"])
         XCTAssertTrue(result.output.contains("queued for retry"), result.output)
     }
+
+    // MARK: - P1 (v1.4.3) regression tests
+
+    /// Writes a custom agent catalog with one hook provider and a hook script that logs its
+    /// arguments, optionally snapshots the state file and can fail its pause call.
+    @discardableResult
+    private func writeHookProvider(_ fixture: TestFixture, id: String = "demo",
+                                   name: String = "Demo Agent", pauseExit: Int = 0,
+                                   snapshotStateTo snapshot: URL? = nil) throws -> URL {
+        let hook = fixture.root.appendingPathComponent("hook-\(id).sh").path
+        let hookLog = fixture.root.appendingPathComponent("hook-\(id).log")
+        var script = "#!/bin/sh\necho \"$@\" >> '\(hookLog.path)'\n"
+        if let snapshot {
+            script += "cp \"$HERMES_HOME/state/game-mode.json\" '\(snapshot.path)' 2>/dev/null || true\n"
+        }
+        script += "if [ \"${1:-}\" = pause ]; then exit \(pauseExit); fi\nexit 0\n"
+        try script.write(toFile: hook, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook)
+        try FileManager.default.createDirectory(at: fixture.env.stateDir, withIntermediateDirectories: true)
+        let catalog: [String: Any] = [
+            "version": 1,
+            "replace_builtin": true,
+            "providers": [[
+                "id": id, "name": name, "kind": "scheduler",
+                "commands": [hook],
+                "pause": [hook, "pause"],
+                "resume": [hook, "resume"],
+            ]],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: catalog)
+        try data.write(to: fixture.env.agentCatalogFile)
+        return hookLog
+    }
+
+    // Item 1: adopted colima_pending must survive a guard start failure.
+    func testAdoptedColimaPendingSurvivesGuardStartFailure() throws {
+        let fixture = try makeFixture(colima: true, colimaRunning: false)
+        try fixture.writeJobs([
+            jobFixture("a", "Alpha", enabled: false, state: "paused", pausedAt: "2026-12-18T20:00:00+08:00"),
+        ])
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(
+            version: 2, started: now, lastTick: now, colimaPending: true,
+            pending: [QueueJob(id: "a", name: "Alpha", order: 0, due: now + 60, attempts: 0)]
+        ))
+        let missingSelf = fixture.root.appendingPathComponent("missing-self").path
+        let broken = GameEngine(env: fixture.env, selfExecutable: missingSelf)
+        let on = broken.turnOn()
+        XCTAssertFalse(on.ok, on.output)
+        XCTAssertTrue(on.output.contains("could not start guard"), on.output)
+        let state = try XCTUnwrap(JobStore.loadState(fixture.env), "state must be kept for off to restore")
+        XCTAssertTrue(state.colimaStopped, "adopted colima_pending must be persisted in the interim state")
+        XCTAssertEqual(state.pausedJobs.map { $0.id }, ["a"])
+
+        let off = fixture.engine.turnOff(now: true)
+        XCTAssertTrue(off.ok, off.output)
+        XCTAssertTrue(fixture.waitUntil(timeout: 3) {
+            FileManager.default.fileExists(atPath: fixture.colimaRunningFile.path)
+        }, "off must still start colima recorded as stopped: \(fixture.colimaLogText)")
+        XCTAssertTrue(fixture.colimaLogText.contains("start"), fixture.colimaLogText)
+        XCTAssertNil(JobStore.loadState(fixture.env))
+    }
+
+    // Item 3: state is durable before the second pause item runs, and a failed pre-write aborts.
+    func testTurnOnPersistsPausedJobsBeforeHooksRun() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha")])
+        let snapshot = fixture.root.appendingPathComponent("state-snapshot.json")
+        let hookLog = try writeHookProvider(fixture, pauseExit: 1, snapshotStateTo: snapshot)
+        let result = fixture.engine.turnOn()
+        XCTAssertTrue(result.ok, result.output)
+        XCTAssertTrue(result.output.contains("warn  could not pause Demo Agent (provider:demo)"), result.output)
+        let observedData = try Data(contentsOf: snapshot)
+        let observed = try XCTUnwrap(JobStore.decodeState(observedData),
+                                     "state file must already exist when the second pause item runs")
+        XCTAssertEqual(observed.pausedJobs.map { $0.id }, ["a"], "first paused job persisted before hooks ran")
+        let hookCalls = fixture.readText(hookLog)
+        XCTAssertTrue(hookCalls.contains("pause"), hookCalls)
+        let state = try XCTUnwrap(JobStore.loadState(fixture.env))
+        XCTAssertEqual(state.pausedJobs.map { $0.id }, ["a"])
+
+        let off = fixture.engine.turnOff(now: true)
+        XCTAssertTrue(off.ok, off.output)
+        XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, true)
+    }
+
+    func testTurnOnAbortsBeforePausingWhenStateWriteFails() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha")])
+        defer { JobStore.testFailSaveState = nil }
+        JobStore.testFailSaveState = { _ in true }
+
+        let result = fixture.engine.turnOn()
+        XCTAssertFalse(result.ok, result.output)
+        XCTAssertTrue(result.output.contains("could not write state file; nothing changed"), result.output)
+        XCTAssertFalse(fixture.calls.contains("cron pause a"),
+                       "no job may be touched when state cannot be persisted: \(fixture.calls)")
+        XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, true)
+        XCTAssertNil(JobStore.loadState(fixture.env))
+        XCTAssertFalse(fixture.selfLogText.contains("--guard"))
+    }
+
+    // Item 4: a colima start that exits non-zero must keep the restore responsibility.
+    func testOffNowKeepsColimaPendingWhenStartFails() throws {
+        let fixture = try makeFixture(colima: true, colimaRunning: true)
+        try fixture.writeJobs([jobFixture("a", "Alpha")])
+        let failingColima = #"""
+        #!/bin/sh
+        RUN="$HERMES_HOME/fake-colima.running"
+        LOG="$HERMES_HOME/fake-colima.log"
+        case "${1:-status}" in
+          status) if [ -f "$RUN" ]; then exit 0; else exit 1; fi ;;
+          start) echo "start" >> "$LOG"; exit 1 ;;
+          stop) echo "stop" >> "$LOG"; rm -f "$RUN"; exit 0 ;;
+          *) exit 2 ;;
+        esac
+        """#
+        try failingColima.write(toFile: try XCTUnwrap(fixture.colimaPath), atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: try XCTUnwrap(fixture.colimaPath))
+        let engine = fixture.engine
+        let on = engine.turnOn()
+        XCTAssertTrue(on.ok, on.output)
+        XCTAssertTrue(try XCTUnwrap(JobStore.loadState(fixture.env)).colimaStopped)
+
+        let off = engine.turnOff(now: true)
+        XCTAssertTrue(off.ok, off.output)
+        XCTAssertTrue(fixture.colimaLogText.contains("start"), "off must try to start colima")
+        let queue = try XCTUnwrap(JobStore.loadQueue(fixture.env),
+                                  "a colima start that exits 1 must stay queued for retry")
+        XCTAssertTrue(queue.colimaPending)
+        XCTAssertNil(JobStore.loadState(fixture.env))
+    }
+
+    func testFlushQueueKeepsColimaPendingWhenStartFails() throws {
+        let fixture = try makeFixture(colima: true, colimaRunning: false)
+        let failingColima = #"""
+        #!/bin/sh
+        LOG="$HERMES_HOME/fake-colima.log"
+        case "${1:-status}" in
+          status) exit 1 ;;
+          start) echo "start" >> "$LOG"; exit 1 ;;
+          *) exit 2 ;;
+        esac
+        """#
+        try failingColima.write(toFile: try XCTUnwrap(fixture.colimaPath), atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: try XCTUnwrap(fixture.colimaPath))
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(started: now, lastTick: now, colimaPending: true, pending: []))
+        let result = fixture.engine.resumeQueueNow()
+        XCTAssertTrue(result.ok, result.output)
+        XCTAssertTrue(result.output.contains("colima did not come up yet"), result.output)
+        let queue = try XCTUnwrap(JobStore.loadQueue(fixture.env), "flush must keep the colima retry pending")
+        XCTAssertTrue(queue.colimaPending)
+    }
+
+    // Item 4: stopWorker confirmation must happen before colima is touched.
+    func testOffNowDoesNotStartColimaWhenRestoreWorkerLockBusy() throws {
+        let fixture = try makeFixture(colima: true, colimaRunning: true)
+        try fixture.writeJobs([jobFixture("a", "Alpha")])
+        let engine = fixture.engine
+        XCTAssertTrue(engine.turnOn().ok)
+        let held = try XCTUnwrap(FileLock(path: fixture.env.workerLockFile))
+        XCTAssertTrue(held.lockNonBlocking())
+        defer { held.release() }
+
+        let off = engine.turnOff(now: true)
+        XCTAssertFalse(off.ok, off.output)
+        XCTAssertTrue(off.output.contains("restore worker did not stop"), off.output)
+        XCTAssertFalse(fixture.colimaLogText.contains("start"), "colima must not be started when aborting")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.colimaRunningFile.path))
+        let state = try XCTUnwrap(JobStore.loadState(fixture.env))
+        XCTAssertTrue(state.colimaStopped)
+        XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, false)
+    }
+
+    // Item 8: a state file that cannot be removed must fail the off instead of claiming success.
+    func testOffNowFailsAndKeepsQueueWhenStateCannotBeRemoved() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha")])
+        let engine = fixture.engine
+        XCTAssertTrue(engine.turnOn().ok)
+        setTestEnv("HOSTILE_FAIL_ID", "a")
+        JobStore.testFailDeleteFile = { url in url.path == fixture.env.stateFile.path }
+        defer {
+            setTestEnv("HOSTILE_FAIL_ID", nil)
+            JobStore.testFailDeleteFile = nil
+        }
+
+        let off = engine.turnOff(now: true)
+        XCTAssertFalse(off.ok, "off must report failure when the state file cannot be removed")
+        XCTAssertTrue(off.output.contains("state file could not be removed"), off.output)
+        XCTAssertFalse(off.output.contains("state cleared"), off.output)
+        XCTAssertNotNil(JobStore.loadState(fixture.env), "state must stay for a retry")
+        let queue = try XCTUnwrap(JobStore.loadQueue(fixture.env), "the retry queue must be kept")
+        XCTAssertEqual(queue.pending.map { $0.id }, ["a"])
+        XCTAssertFalse(fixture.selfLogText.contains("--restore-worker"), "worker must not be started")
+    }
+
+    // Item 9: protect list applies to hook providers even without a jobs.json.
+    func testProviderHookProtectedByIdWithoutJobsFile() throws {
+        let fixture = try makeFixture(colima: false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.env.jobsFile.path))
+        let hookLog = try writeHookProvider(fixture)
+        XCTAssertTrue(JobStore.saveProtect(fixture.env,
+                                           ProtectList(protectedIds: ["provider:demo"], protectedNames: [])))
+        let dry = fixture.engine.turnOn(dryRun: true)
+        XCTAssertTrue(dry.ok, dry.output)
+        XCTAssertFalse(dry.output.contains("plan  pause Demo Agent (provider:demo)"),
+                       "dry-run preview must skip a protected hook: \(dry.output)")
+
+        let on = fixture.engine.turnOn()
+        XCTAssertTrue(on.ok, on.output)
+        XCTAssertFalse(fixture.readText(hookLog).contains("pause"), "protected hook must not be paused")
+        XCTAssertEqual(JobStore.loadState(fixture.env)?.pausedJobs.count, 0)
+    }
+
+    func testProviderHookProtectedByNameWithoutJobsFile() throws {
+        let fixture = try makeFixture(colima: false)
+        let hookLog = try writeHookProvider(fixture, name: "Demo Agent")
+        XCTAssertTrue(JobStore.saveProtect(fixture.env,
+                                           ProtectList(protectedIds: [], protectedNames: ["Demo Agent"])))
+        let dry = fixture.engine.turnOn(dryRun: true)
+        XCTAssertTrue(dry.ok, dry.output)
+        XCTAssertFalse(dry.output.contains("plan  pause Demo Agent (provider:demo)"), dry.output)
+
+        let on = fixture.engine.turnOn()
+        XCTAssertTrue(on.ok, on.output)
+        XCTAssertFalse(fixture.readText(hookLog).contains("pause"), "protected hook must not be paused")
+        XCTAssertEqual(JobStore.loadState(fixture.env)?.pausedJobs.count, 0)
+    }
+
+    func testCorruptProtectFileBlocksTurnOnWithoutJobsFile() throws {
+        let fixture = try makeFixture(colima: false)
+        let hookLog = try writeHookProvider(fixture)
+        try FileManager.default.createDirectory(at: fixture.env.stateDir, withIntermediateDirectories: true)
+        try "not-json".write(to: fixture.env.protectFile, atomically: true, encoding: .utf8)
+
+        let result = fixture.engine.turnOn()
+        XCTAssertFalse(result.ok, "corrupt protect file must abort even without jobs.json")
+        XCTAssertTrue(result.output.contains("protect file is unreadable"), result.output)
+        XCTAssertFalse(fixture.readText(hookLog).contains("pause"))
+        XCTAssertNil(JobStore.loadState(fixture.env))
+    }
 }

@@ -302,4 +302,68 @@ final class HermesGatewayTests: GameConsoleTestCase {
         XCTAssertNil(JobStore.loadState(fixture.env))
         XCTAssertNil(JobStore.loadQueue(fixture.env))
     }
+
+    // MARK: P1 regressions: gateway state must be durable before/after launchd changes
+
+    func testGatewayPreWriteFailureSkipsBootoutAndReturnsFailure() throws {
+        let fixture = try makeFixture(colima: false)
+        defer {
+            JobStore.testFailSaveState = nil
+            clearStubEnv()
+        }
+        let stubs = try makeStubs(fixture, loaded: true)
+        try writeEmptyCatalog(fixture)
+        saveSettings(fixture, quitAgents: true)
+        JobStore.testFailSaveState = { $0.gatewaySuspended }
+
+        let result = fixture.engine.turnOn()
+        XCTAssertFalse(result.ok, "a gateway suspension that cannot be recorded is a partial failure")
+        XCTAssertTrue(result.output.contains("could not record Hermes gateway suspension"), result.output)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stubs.loaded.path), "gateway must stay loaded")
+        XCTAssertFalse(launchctlLog(stubs).contains("bootout"), "no bootout without a durable restore record")
+        let state = try XCTUnwrap(JobStore.loadState(fixture.env))
+        XCTAssertFalse(state.gatewaySuspended, "state must not claim the gateway was suspended")
+
+        JobStore.testFailSaveState = nil
+        let off = fixture.engine.turnOff(now: true)
+        XCTAssertTrue(off.ok, off.output)
+        XCTAssertFalse(off.output.contains("resume Hermes gateway"), off.output)
+        XCTAssertNil(JobStore.loadState(fixture.env))
+    }
+
+    func testFailedBootoutRollbackWriteFailureKeepsGatewayFlagged() throws {
+        let fixture = try makeFixture(colima: false)
+        defer {
+            JobStore.testFailSaveState = nil
+            clearStubEnv()
+        }
+        let stubs = try makeStubs(fixture, loaded: true)
+        try writeEmptyCatalog(fixture)
+        var s = ConsoleSettings()
+        s.pauseCron = true
+        s.unloadModels = false
+        s.stopColima = false
+        s.quitAgentApps = true
+        s.staggeredRestore = false
+        s.staggerSeconds = 1
+        XCTAssertTrue(SettingsStore.save(fixture.env, s))
+        try fixture.writeJobs([jobFixture("a", "Alpha")])
+        try Data().write(to: stubs.failBootout)
+        var matches = 0
+        JobStore.testFailSaveState = { state in
+            // Let the paused-jobs write through; fail the rollback write and its retries.
+            guard !state.gatewaySuspended, !state.pausedJobs.isEmpty, state.freeAfter == nil else { return false }
+            matches += 1
+            return matches >= 2
+        }
+
+        let result = fixture.engine.turnOn()
+        XCTAssertTrue(result.ok, result.output)
+        XCTAssertTrue(result.output.contains("could not roll back state after failed gateway suspend"), result.output)
+        let state = try XCTUnwrap(JobStore.loadState(fixture.env))
+        XCTAssertTrue(state.gatewaySuspended,
+                      "conservative: keep the gateway flagged suspended when the rollback write fails")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stubs.loaded.path))
+        XCTAssertGreaterThanOrEqual(matches, 3, "the rollback write must be retried")
+    }
 }

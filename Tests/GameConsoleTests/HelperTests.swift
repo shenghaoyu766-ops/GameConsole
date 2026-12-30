@@ -243,4 +243,84 @@ final class HelperTests: GameConsoleTestCase {
         let logged = fixture.waitUntil { fixture.selfLogText.contains("--guard --flag") }
         XCTAssertTrue(logged, "detached child should run and log its args: \(fixture.selfLogText)")
     }
+
+    // MARK: Worker lock probing / identity-bound escalation
+
+    func testUnreadableWorkerLockIsTreatedAsError() throws {
+        let fixture = try makeFixture(colima: false)
+        XCTAssertTrue(JobStore.saveState(fixture.env, GameState(on: true, since: "now")))
+        let lockURL = fixture.env.workerLockFile
+        try "12345\n".write(to: lockURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockURL.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: lockURL.path)
+        }
+        let engine = fixture.engine
+        XCTAssertEqual(engine.workerLockState(), .error)
+        XCTAssertTrue(engine.workerRunning(), "an unreadable lock must be treated as busy")
+        XCTAssertFalse(engine.stopWorker(waitUpTo: 0.2), "stopWorker must fail closed on an unreadable lock")
+        let off = engine.turnOff(now: true)
+        XCTAssertFalse(off.ok, off.output)
+        XCTAssertTrue(off.output.contains("restore worker did not stop"), off.output)
+        XCTAssertNotNil(JobStore.loadState(fixture.env), "state must remain when worker liveness is unknown")
+    }
+
+    func testStopWorkerDoesNotKillReusedPid() throws {
+        let fixture = try makeFixture(colima: false)
+        let ready = fixture.root.appendingPathComponent("worker-ready")
+        // A stand-in "worker": ignores SIGTERM, then execs into an unrelated process keeping the
+        // same pid while the lock file still points at it (pid-reuse stand-in).
+        let src = fixture.root.appendingPathComponent("reexec-worker.c")
+        let exe = fixture.root.appendingPathComponent("fake-restore-worker").path
+        let code = """
+        #include <signal.h>
+        #include <stdio.h>
+        #include <unistd.h>
+        int main(int argc, char **argv) {
+            (void)argc; (void)argv;
+            signal(SIGTERM, SIG_IGN);
+            FILE *f = fopen("\(ready.path)", "w");
+            if (f) { fputs("ready", f); fclose(f); }
+            usleep(200000);
+            char *args[] = {"/bin/sleep", "30", NULL};
+            execv("/bin/sleep", args);
+            return 1;
+        }
+        """
+        try code.write(to: src, atomically: true, encoding: .utf8)
+        let cc = Process()
+        cc.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+        cc.arguments = ["-O0", "-x", "c", src.path, "-o", exe]
+        try cc.run()
+        cc.waitUntilExit()
+        XCTAssertEqual(cc.terminationStatus, 0, "cc failed building the fake worker")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exe)
+
+        let worker = Process()
+        worker.executableURL = URL(fileURLWithPath: exe)
+        worker.arguments = ["--restore-worker"]
+        try worker.run()
+        let pid = worker.processIdentifier
+        defer {
+            if ProcessTable.isRunning(pid) { kill(pid, SIGKILL) }
+            worker.waitUntilExit()
+            try? FileManager.default.removeItem(at: ready)
+        }
+        try FileManager.default.createDirectory(at: fixture.env.stateDir, withIntermediateDirectories: true)
+        try "\(pid)\n".write(to: fixture.env.workerLockFile, atomically: true, encoding: .utf8)
+        let held = try XCTUnwrap(FileLock(path: fixture.env.workerLockFile))
+        XCTAssertTrue(held.lockNonBlocking())
+        defer { held.release() }
+        let engine = GameEngine(env: fixture.env, selfExecutable: exe)
+        XCTAssertTrue(fixture.waitUntil(timeout: 2) { FileManager.default.fileExists(atPath: ready.path) },
+                      "fixture worker must have installed its TERM trap")
+        XCTAssertEqual(engine.validRolePID(fixture.env.workerLockFile, role: "--restore-worker"), pid,
+                       "fixture process must look like the restore worker first")
+
+        let stopped = engine.stopWorker(waitUpTo: 0.5)
+        XCTAssertFalse(stopped, "the lock is still held, so stopWorker must not report success")
+        XCTAssertTrue(ProcessTable.isRunning(pid), "a pid that changed identity must not be KILLed")
+        XCTAssertEqual(ProcessTable.path(of: pid), "/bin/sleep",
+                       "fixture process should have exec'd into the unrelated binary")
+    }
 }

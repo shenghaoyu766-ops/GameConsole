@@ -320,4 +320,122 @@ final class WorkerGuardTests: GameConsoleTestCase {
                        "guard must not pause a job while off is in progress")
         XCTAssertFalse(fixture.calls.contains("cron pause b"))
     }
+
+    // MARK: P1 regressions: guard cross-session state, rollback re-enable, worker merge
+
+    func testGuardStaysWhenStateRewrittenOnWhileWaitingForLock() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha", enabled: false, state: "paused")])
+        let engine = fixture.engine
+        engine.guardPendingJobs = [PausedJob(id: "a", name: "Alpha")]
+        let lock = try XCTUnwrap(FileLock(path: fixture.env.opLockFile))
+        XCTAssertTrue(lock.lockExclusive(timeout: 1))
+        let done = DispatchSemaphore(value: 0)
+        let result = LockedArray<Bool>(repeating: true, count: 1)
+        DispatchQueue.global().async {
+            result.set(0, engine.guardSyncOnce())
+            done.signal()
+        }
+        Thread.sleep(forTimeInterval: 0.15)
+        XCTAssertFalse(fixture.calls.contains("cron resume a"), "rollback must wait for the operation lock")
+        // Simulate a new `on` writing on=true while the old guard waits for the lock.
+        XCTAssertTrue(JobStore.saveState(fixture.env,
+                                         GameState(on: true, since: "2026-12-30T20:00:00+08:00")))
+        lock.release()
+        XCTAssertEqual(done.wait(timeout: .now() + 3), .success)
+        XCTAssertFalse(result.values[0], "state is still on -> the old guard must stay alive")
+        XCTAssertFalse(fixture.calls.contains("cron resume a"),
+                       "must not resume a guard job while game mode is on: \(fixture.calls)")
+        let state = try XCTUnwrap(JobStore.loadState(fixture.env))
+        XCTAssertEqual(state.pausedJobs, [PausedJob(id: "a", name: "Alpha")],
+                       "pending guard job must be merged into the new state")
+        XCTAssertTrue(engine.guardPendingJobs.isEmpty)
+    }
+
+    func testGuardRollbackSkipsReenabledJob() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([
+            jobFixture("a", "Alpha", enabled: true, state: "scheduled"),
+            jobFixture("b", "Beta", enabled: false, state: "paused", pausedAt: "2026-12-18T20:00:00+08:00"),
+        ])
+        let engine = fixture.engine
+        engine.guardPendingJobs = [PausedJob(id: "a", name: "Alpha"), PausedJob(id: "b", name: "Beta")]
+
+        let exited = engine.guardSyncOnce()
+        XCTAssertTrue(exited)
+        XCTAssertFalse(fixture.calls.contains("cron resume a"),
+                       "a job the user re-enabled must be left alone: \(fixture.calls)")
+        XCTAssertTrue(fixture.calls.contains("cron resume b"), fixture.calls)
+        XCTAssertTrue(fixture.actionLogText.contains("skipped 1 job(s)"), fixture.actionLogText)
+    }
+
+    func testWorkerPreservesJobAppendedByGuardDuringTick() throws {
+        setTestEnv("GAMECONSOLE_STAGGER_SECONDS", "1")
+        setTestEnv("FAKE_COLIMA_START_DELAY", "1")
+        defer {
+            setTestEnv("GAMECONSOLE_STAGGER_SECONDS", nil)
+            setTestEnv("FAKE_COLIMA_START_DELAY", nil)
+            setTestEnv("HOSTILE_FAIL_ID", nil)
+        }
+        let fixture = try makeFixture(colima: true, colimaRunning: false)
+        try fixture.writeJobs([
+            jobFixture("a", "Alpha", enabled: false, state: "paused", pausedAt: "2026-12-18T20:00:00+08:00"),
+            jobFixture("x", "Xray", enabled: false, state: "paused", pausedAt: "2026-12-18T20:00:00+08:00"),
+        ])
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(
+            version: 2, started: now, lastTick: now, colimaPending: true,
+            pending: [QueueJob(id: "a", name: "Alpha", order: 0, due: now - 2, attempts: 0)]
+        ))
+        let engine = fixture.engine
+        let done = DispatchSemaphore(value: 0)
+        let rcBox = LockedArray<Int32>(repeating: -99, count: 1)
+        DispatchQueue.global().async {
+            rcBox.set(0, engine.runRestoreWorker())
+            done.signal()
+        }
+        XCTAssertTrue(fixture.waitUntil(timeout: 5) { fixture.colimaLogText.contains("start") },
+                      "worker must be inside the lock-free colima start")
+
+        // While the worker only holds its snapshot, a guard rollback (failed resume) appends x.
+        setTestEnv("HOSTILE_FAIL_ID", "x")
+        engine.guardPendingJobs = [PausedJob(id: "x", name: "Xray")]
+        XCTAssertTrue(engine.guardSyncOnce(), "no state -> guard rolls back")
+        XCTAssertTrue(try XCTUnwrap(JobStore.loadQueue(fixture.env)).pending.contains { $0.id == "x" },
+                      "guard appended x while the worker was mid-tick")
+        setTestEnv("HOSTILE_FAIL_ID", nil)
+
+        XCTAssertEqual(done.wait(timeout: .now() + 15), .success)
+        XCTAssertEqual(rcBox.values[0], 0)
+        XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, true)
+        XCTAssertEqual(fixture.job("x")?["enabled"] as? Bool, true,
+                       "a job appended by the guard during the worker tick must not be lost")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.env.queueFile.path))
+    }
+
+    func testWorkerRetriesWhenQueueRemovalFails() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([
+            jobFixture("a", "Alpha", enabled: false, state: "paused", pausedAt: "2026-12-18T20:00:00+08:00"),
+        ])
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(
+            version: 2, started: now, lastTick: now, colimaPending: false,
+            pending: [QueueJob(id: "a", name: "Alpha", order: 0, due: now - 1, attempts: 0)]
+        ))
+        var failedOnce = false
+        JobStore.testFailDeleteFile = { url in
+            guard url.path == fixture.env.queueFile.path, !failedOnce else { return false }
+            failedOnce = true
+            return true
+        }
+        defer { JobStore.testFailDeleteFile = nil }
+
+        let rc = runWorkerInBackground(fixture.engine, timeout: 15)
+        XCTAssertEqual(rc, 0)
+        XCTAssertTrue(fixture.queueLogText.contains("could not remove restore queue"), fixture.queueLogText)
+        XCTAssertTrue(fixture.queueLogText.contains("queue complete"), fixture.queueLogText)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.env.queueFile.path))
+        XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, true)
+    }
 }
