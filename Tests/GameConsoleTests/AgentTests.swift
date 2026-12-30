@@ -122,6 +122,80 @@ final class AgentTests: GameConsoleTestCase {
         XCTAssertFalse(AgentCatalog.isAvailable(AgentProvider(id: "empty"), env: fixture.env))
     }
 
+    func testHookArgvIsPreservedVerbatim() throws {
+        let fixture = try makeFixture(colima: false)
+        let spaced = fixture.root.appendingPathComponent("dir with space")
+        try FileManager.default.createDirectory(at: spaced, withIntermediateDirectories: true)
+        let hook = spaced.appendingPathComponent("hook")
+        try "#!/bin/sh\nexit 0\n".write(to: hook, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook.path)
+
+        let pause = [hook.path, "pause", "--tag", "A", "--tag", "B", "", "MiXeD", "--Dir", "/tmp/with space"]
+        let resume = [hook.path, "resume", "--tag", "A", "--tag", "B"]
+        try writeCatalog(fixture, [AgentProvider(
+            id: "demo", name: "Demo", kind: "scheduler", commands: [hook.path, hook.path, " "],
+            pause: pause, resume: resume
+        )])
+        let loaded = try XCTUnwrap(AgentCatalog.load(fixture.env).providers.first { $0.id == "demo" })
+        XCTAssertEqual(loaded.pause, pause, "hook argv must keep order, repeats, empty and literal args")
+        XCTAssertEqual(loaded.resume, resume)
+        XCTAssertEqual(loaded.commands, [hook.path], "commands still use the deduplicating clean()")
+        XCTAssertTrue(loaded.isHook)
+        XCTAssertTrue(AgentCatalog.isAvailable(loaded, env: fixture.env))
+    }
+
+    func testHookArgvLimitsRejectWholeHook() throws {
+        let fixture = try makeFixture(colima: false)
+        let script = fixture.root.appendingPathComponent("hook.sh").path
+        let tooMany = [script, "pause"] + (0..<15).map { "--flag\($0)" }
+        XCTAssertEqual(tooMany.count, 17)
+        let longArg = [script, String(repeating: "x", count: 513)]
+        let rejected: [(String, [String], [String])] = [
+            ("too many args", tooMany, [script, "resume"]),
+            ("oversized arg", [script, "pause"], longArg),
+            ("empty argv0", ["", "pause"], [script, "resume"]),
+            ("blank argv0", ["   ", "pause"], [script, "resume"]),
+            ("control char argv0", ["/bin/sh\n", "pause"], [script, "resume"]),
+            ("empty argv", [], [script, "resume"]),
+        ]
+        for (label, pause, resume) in rejected {
+            try writeCatalog(fixture, [AgentProvider(id: "demo", name: "Demo", kind: "scheduler",
+                                                     pause: pause, resume: resume)])
+            let loaded = try XCTUnwrap(AgentCatalog.load(fixture.env).providers.first { $0.id == "demo" })
+            XCTAssertNil(loaded.pause, "\(label): pause must be rejected")
+            XCTAssertNil(loaded.resume, "\(label): resume must be rejected with it")
+            XCTAssertFalse(loaded.isHook, label)
+        }
+        // Exactly at the limits is accepted.
+        let atLimit = [script] + (0..<15).map { _ in String(repeating: "a", count: 512) }
+        XCTAssertEqual(atLimit.count, 16)
+        try writeCatalog(fixture, [AgentProvider(id: "demo", name: "Demo", kind: "scheduler",
+                                                 pause: atLimit, resume: [script, "resume"])])
+        let ok = try XCTUnwrap(AgentCatalog.load(fixture.env).providers.first { $0.id == "demo" })
+        XCTAssertEqual(ok.pause, atLimit)
+        XCTAssertTrue(ok.isHook)
+    }
+
+    func testHookRunnerPassesLiteralArgvToExecutable() throws {
+        let fixture = try makeFixture(colima: false)
+        let log = fixture.root.appendingPathComponent("argv.log")
+        let hook = fixture.root.appendingPathComponent("argv-hook.sh")
+        let text = """
+        #!/bin/sh
+        for a in "$@"; do printf '%s\\n' "$a"; done >> '\(log.path)'
+        exit 0
+        """
+        try text.write(to: hook, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook.path)
+        let pause = [hook.path, "pause", "--tag", "A", "--tag", "B", "", "--Tag", "C"]
+        try writeCatalog(fixture, [AgentProvider(id: "demo", name: "Demo", kind: "scheduler",
+                                                 commands: [hook.path], pause: pause,
+                                                 resume: [hook.path, "resume"])])
+        let provider = try XCTUnwrap(AgentCatalog.load(fixture.env).providers.first { $0.id == "demo" })
+        XCTAssertTrue(ProviderHook.pause(provider, env: fixture.env))
+        XCTAssertEqual(fixture.readText(log), "pause\n--tag\nA\n--tag\nB\n\n--Tag\nC\n")
+    }
+
     // MARK: Custom task hooks
 
     func testCustomProviderPauseRestoreAndStatus() throws {
