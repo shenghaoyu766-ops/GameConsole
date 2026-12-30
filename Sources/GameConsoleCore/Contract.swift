@@ -193,6 +193,14 @@ public enum ColimaState: Equatable, Sendable {
     case unknown(String)
 }
 
+/// Panel-level colima activity inferred from running processes. `.unknown` is shown when a
+/// candidate `limactl` process exists but Colima instance evidence cannot be established.
+public enum ColimaActivity: Equatable, Sendable {
+    case stopped
+    case running
+    case unknown
+}
+
 public struct StatusReport: Equatable, Sendable {
     public var state: GameState?
     public var pending: Int
@@ -234,13 +242,20 @@ public struct ProcSample: Identifiable, Equatable, Sendable {
     public let path: String
     public let cpuPct: Double
     public let rssBytes: UInt64
+    /// Start-time identity (from proc_bsdinfo) so a confirmation/sample can be re-verified
+    /// against pid reuse even when the executable path is identical.
+    public let startSec: UInt64
+    public let startUsec: UInt64
     public var id: Int32 { pid }
-    public init(pid: Int32, name: String, path: String, cpuPct: Double, rssBytes: UInt64) {
+    public init(pid: Int32, name: String, path: String, cpuPct: Double, rssBytes: UInt64,
+                startSec: UInt64 = 0, startUsec: UInt64 = 0) {
         self.pid = pid
         self.name = name
         self.path = path
         self.cpuPct = cpuPct
         self.rssBytes = rssBytes
+        self.startSec = startSec
+        self.startUsec = startUsec
     }
 }
 
@@ -253,9 +268,12 @@ public struct SystemMetrics: Equatable, Sendable {
     public var swapUsed: String
     public var llama: [ProcSample]
     public var colimaRunning: Bool
+    /// Three-state panel indicator (running / stopped / unknown when limactl evidence is missing).
+    public var colimaActivity: ColimaActivity
     public init(cpuPct: Double? = nil, gpuPct: Int? = nil, gpuMemBytes: UInt64? = nil,
                 freeMemPct: Int? = nil, memUsedPct: Int? = nil, swapUsed: String = "0 B",
-                llama: [ProcSample] = [], colimaRunning: Bool = false) {
+                llama: [ProcSample] = [], colimaRunning: Bool = false,
+                colimaActivity: ColimaActivity = .stopped) {
         self.cpuPct = cpuPct
         self.gpuPct = gpuPct
         self.gpuMemBytes = gpuMemBytes
@@ -264,6 +282,7 @@ public struct SystemMetrics: Equatable, Sendable {
         self.swapUsed = swapUsed
         self.llama = llama
         self.colimaRunning = colimaRunning
+        self.colimaActivity = colimaActivity == .stopped && colimaRunning ? .running : colimaActivity
     }
 }
 

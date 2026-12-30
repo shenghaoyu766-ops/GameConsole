@@ -191,15 +191,17 @@ enum AgentControl {
             // Local model engines/servers belong to the model unload path only; optional agent
             // quit must never SIGTERM them (e.g. unloadModels=false + quitAgentApps=true).
             let modelIdentities = ProcessTable.localModelProcesses().map { $0.id }
-            for p in ProcessTable.scanPaths() where p.pid > 1 && p.pid != own
-                && !ancestors.contains(p.pid) && !appPIDs.contains(p.pid) {
-                let lname = p.name.lowercased()
+            for entry in ProcessTable.scanIdentities() where entry.identity.pid > 1
+                && entry.identity.pid != own && !ancestors.contains(entry.identity.pid)
+                && !appPIDs.contains(entry.identity.pid) {
+                let id = entry.identity
+                let lname = entry.name.lowercased()
                 guard needles.contains(lname) || isRuntimeName(lname) else { continue }
-                let args = needles.contains(lname) ? [] : ProcessTable.arguments(of: p.pid)
-                guard processMatches(needles: needles, name: p.name, args: args),
-                      let id = ProcessTable.identity(of: p.pid),
+                let args = needles.contains(lname) ? [] : ProcessTable.arguments(of: id.pid)
+                guard processMatches(needles: needles, name: entry.name, args: args),
+                      ProcessTable.matches(id),
                       !modelIdentities.contains(id) else { continue }
-                processes.append(ProcessTarget(identity: id, name: p.name))
+                processes.append(ProcessTarget(identity: id, name: entry.name))
             }
         }
         return (apps, processes)
@@ -238,7 +240,7 @@ enum AgentControl {
             }
         }
         if !targets.processes.isEmpty {
-            for t in targets.processes where ProcessTable.matches(t.identity) { kill(t.identity.pid, SIGTERM) }
+            for t in targets.processes { ProcessTable.sendSignal(SIGTERM, to: t.identity) }
             let deadline = Date().addingTimeInterval(2.0)
             while Date() < deadline && targets.processes.contains(where: { ProcessTable.matches($0.identity) }) {
                 Thread.sleep(forTimeInterval: 0.05)
