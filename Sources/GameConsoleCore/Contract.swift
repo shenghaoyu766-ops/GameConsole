@@ -27,6 +27,7 @@ public struct HermesEnv: Sendable {
     public var workerLockFile: URL { stateDir.appendingPathComponent("game-mode-restore.lock") }
     public var actionLog: URL { stateDir.appendingPathComponent("game-mode.log") }
     public var queueBadFile: URL { stateDir.appendingPathComponent("game-mode-restore.bad") }
+    public var stateBadFile: URL { stateDir.appendingPathComponent("game-mode.bad") }
     private static let localBinPath: String = {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin").path
     }()

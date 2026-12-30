@@ -37,7 +37,7 @@ extension GameEngine {
         let sorted = queue.pending.sorted { $0.order < $1.order }
         queue.pending = sorted.enumerated().map { index, job in
             var copy = job
-            copy.due = now + Double(staggerBase * (index + 1))
+            copy.due = now + GameEngine.staggerOffset(base: staggerBase, index: index)
             copy.attempts = 0
             return copy
         }
@@ -99,7 +99,8 @@ extension GameEngine {
         case stateOn
         case stateOnQueueKept
         case queueMissing
-        case queueUnreadable
+        case queueUnreadable(moved: URL?)
+        case queueIOError(String)
     }
     /// Merges this tick's delta (removed/updated jobs, cleared colima/gateway flags) into the
     /// queue currently on disk while holding the op lock, so items appended by the guard during
@@ -112,10 +113,16 @@ extension GameEngine {
             return JobStore.deleteFile(env.queueFile) ? .stateOn : .stateOnQueueKept
         }
         guard fm.fileExists(atPath: env.queueFile.path) else { return .queueMissing }
-        guard let current = JobStore.loadQueue(env) else {
-            JobStore.deleteFile(env.queueBadFile)
-            try? fm.moveItem(at: env.queueFile, to: env.queueBadFile)
-            return .queueUnreadable
+        let current: RestoreQueue
+        switch JobStore.loadQueueOutcome(env) {
+        case .ok(let q):
+            current = q
+        case .missing:
+            return .queueMissing
+        case .corrupt:
+            return .queueUnreadable(moved: moveToBad(env.queueFile))
+        case .ioError(let why):
+            return .queueIOError(why)
         }
         let snapshotIDs = Set(snapshot.pending.map { $0.id })
         var merged: [QueueJob] = []
@@ -295,9 +302,16 @@ extension GameEngine {
                 return 0
             case .queueMissing:
                 return 0
-            case .queueUnreadable:
-                JobStore.queueLog(env, "queue unreadable; moved to game-mode-restore.bad")
+            case .queueUnreadable(let moved):
+                if let moved {
+                    JobStore.queueLog(env, "queue unreadable; moved to \(moved.path)")
+                } else {
+                    JobStore.queueLog(env, "queue unreadable; could not move it to game-mode-restore.bad")
+                }
                 return 0
+            case .queueIOError(let why):
+                JobStore.queueLog(env, "could not read restore queue \(env.queueFile.path): \(why)")
+                return 1
             case .completed:
                 JobStore.queueLog(env, "queue complete")
                 return 0
@@ -311,7 +325,7 @@ extension GameEngine {
             while Date() < deadline {
                 guard let outcome = commitPendingDelta(base, bypassOpLock: true) else { return }
                 switch outcome {
-                case .saved, .completed, .stateOn, .stateOnQueueKept, .queueMissing, .queueUnreadable, .deleteFailed:
+                case .saved, .completed, .stateOn, .stateOnQueueKept, .queueMissing, .queueUnreadable, .queueIOError, .deleteFailed:
                     clearPendingDelta()
                     return
                 case .saveFailed:
@@ -320,19 +334,44 @@ extension GameEngine {
             }
             JobStore.queueLog(env, "could not save restore queue before exit")
         }
+        var jobsBackoff: TimeInterval = 1
+        var lastJobsUnreadableLog: TimeInterval = 0
         while true {
             if Self.workerStopRequested() { return 0 }
             // Only a readable state with on == true means game mode was re-enabled.
-            guard let snapshot = withRestoreOpLock({ () -> (state: GameState?, exists: Bool, queue: RestoreQueue?, dropped: Bool) in
-                let state = JobStore.loadState(env)
+            typealias Snapshot = (state: GameState?, stateNote: String?, stateError: String?,
+                                  queueExists: Bool, queueOutcome: JobStore.LoadOutcome<RestoreQueue>?, dropped: Bool)
+            guard let snapshot: Snapshot = withRestoreOpLock({ () -> Snapshot in
+                var state: GameState? = nil
+                var stateNote: String? = nil
+                var stateError: String? = nil
+                switch JobStore.loadStateOutcome(env) {
+                case .ok(let s):
+                    state = s
+                case .missing:
+                    break
+                case .corrupt:
+                    if let moved = moveToBad(env.stateFile, badBase: env.stateBadFile) {
+                        stateNote = "state file unreadable; moved to \(moved.path)"
+                    } else {
+                        stateNote = "state file unreadable; could not move it aside"
+                    }
+                case .ioError(let why):
+                    stateError = "could not read state file \(env.stateFile.path): \(why); waiting"
+                }
                 let exists = fm.fileExists(atPath: env.queueFile.path)
-                let queue = exists ? JobStore.loadQueue(env) : nil
+                let queueOutcome: JobStore.LoadOutcome<RestoreQueue>? = exists ? JobStore.loadQueueOutcome(env) : nil
                 var dropped = true
                 if let state, state.on {
                     dropped = JobStore.deleteFile(env.queueFile)
                 }
-                return (state, exists, queue, dropped)
+                return (state, stateNote, stateError, exists, queueOutcome, dropped)
             }) else { return 1 }
+            if let note = snapshot.stateNote { JobStore.queueLog(env, note) }
+            if let stateError = snapshot.stateError {
+                JobStore.queueLog(env, stateError)
+                return 1
+            }
             if let state = snapshot.state, state.on {
                 if snapshot.dropped {
                     JobStore.queueLog(env, "game mode re-enabled; dropping the restore queue")
@@ -341,24 +380,29 @@ extension GameEngine {
                 }
                 return 0
             }
-            guard snapshot.exists else { return 0 }
+            guard snapshot.queueExists else { return 0 }
             var queue: RestoreQueue
-            if let q = snapshot.queue {
+            switch snapshot.queueOutcome {
+            case .some(.ok(let q)):
                 queue = q
-            } else {
-                // Re-read under the op lock: the queue file may have been replaced with a valid one.
-                let recovered: RestoreQueue?? = withRestoreOpLock {
-                    if let fresh = JobStore.loadQueue(env) { return fresh }
-                    JobStore.deleteFile(env.queueBadFile)
-                    try? fm.moveItem(at: env.queueFile, to: env.queueBadFile)
-                    return nil
+            case .some(.corrupt):
+                let movedBox = LockedArray<URL?>(repeating: nil, count: 1)
+                let lockOK: Bool = withRestoreOpLock { () -> Bool in
+                    movedBox.set(0, moveToBad(env.queueFile))
+                    return true
+                } ?? false
+                guard lockOK else { return 1 }
+                if let moved = movedBox.values[0] {
+                    JobStore.queueLog(env, "queue unreadable; moved to \(moved.path)")
+                } else {
+                    JobStore.queueLog(env, "queue unreadable; could not move it to game-mode-restore.bad")
                 }
-                guard let recoveredInner = recovered else { return 1 }
-                guard let fresh = recoveredInner else {
-                    JobStore.queueLog(env, "queue unreadable; moved to game-mode-restore.bad")
-                    return 0
-                }
-                queue = fresh
+                return 0
+            case .some(.ioError(let why)):
+                JobStore.queueLog(env, "could not read restore queue \(env.queueFile.path): \(why); keeping it")
+                return 1
+            case .some(.missing), .none:
+                return 0
             }
             // Apply any delta that is still in memory (a previous save failed) so this tick does
             // not re-run a hook that already succeeded.
@@ -416,10 +460,21 @@ extension GameEngine {
             }
             // Fresh timestamps after blocking work (colima start can take minutes): a slow tick is
             // not a system sleep and must not re-stagger the queue or reset retry attempts.
-            let jobs = JobStore.loadJobsChecked(env)
+            // Only read jobs.json when a cron job actually needs cron state; hooks never touch it.
+            let needsJobs = queue.pending.contains { !ProviderHook.isProviderJob($0.id) }
+            var jobs: [JobInfo] = []
+            var jobsUnreadable = false
+            if needsJobs {
+                switch JobStore.loadJobsResult(env) {
+                case .ok(let list):
+                    jobs = list
+                    jobsBackoff = 1
+                case .missing, .corrupt, .ioError:
+                    jobsUnreadable = true
+                }
+            }
             let dueNow = Date().timeIntervalSince1970
             var remaining: [QueueJob] = []
-            var jobsUnreadable = false
             var interrupted = false
             for job in queue.pending.sorted(by: { $0.order < $1.order }) {
                 if job.due > dueNow {
@@ -434,10 +489,9 @@ extension GameEngine {
                 let result: QueueJob?
                 if ProviderHook.isProviderJob(job.id) {
                     result = workerHandleDueJob(job, jobs: [], now: Date().timeIntervalSince1970)
-                } else if let jobs {
+                } else if !jobsUnreadable {
                     result = workerHandleDueJob(job, jobs: jobs, now: Date().timeIntervalSince1970)
                 } else {
-                    jobsUnreadable = true
                     result = job // cannot confirm: keep the job in the queue
                 }
                 if Self.workerStopRequested() {
@@ -480,7 +534,18 @@ extension GameEngine {
                     if interrupted { break }
                 }
             }
-            if jobsUnreadable { JobStore.queueLog(env, "jobs.json unreadable; retrying") }
+            var unreadableSleep: TimeInterval = 0
+            if jobsUnreadable {
+                let now = Date().timeIntervalSince1970
+                if now - lastJobsUnreadableLog >= 60 {
+                    JobStore.queueLog(env, "jobs.json unreadable; retrying (backoff \(Int(jobsBackoff))s)")
+                    lastJobsUnreadableLog = now
+                }
+                unreadableSleep = jobsBackoff
+                jobsBackoff = min(15, jobsBackoff * 2)
+            } else if needsJobs {
+                jobsBackoff = 1
+            }
             remaining.sort { $0.order < $1.order }
             queue.pending = remaining
             queue.lastTick = Date().timeIntervalSince1970
@@ -509,6 +574,7 @@ extension GameEngine {
                 sleepTime = min(15.0, max(0.5, nextDue - t))
             }
             if pendingDeltaActive { sleepTime = min(sleepTime, 0.2) }
+            if jobsUnreadable { sleepTime = max(sleepTime, unreadableSleep) }
             Self.workerSleep(sleepTime)
         }
     }

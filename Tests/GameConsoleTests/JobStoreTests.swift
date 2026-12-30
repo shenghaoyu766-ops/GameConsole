@@ -187,4 +187,139 @@ final class JobStoreTests: GameConsoleTestCase {
         XCTAssertFalse(JobStore.saveQueue(fixture.env, invalidQueue))
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.env.queueFile.path))
     }
+
+    // MARK: P2: strict numeric decode validation
+
+    func testDecodeQueueRejectsCorruptNumericAndMissingBounds() {
+        let now = Date().timeIntervalSince1970
+        // last_tick valid + due "nan": both time comparisons would be false and silently drop.
+        let nanDue = "{\"version\":2,\"started\":\(now),\"last_tick\":\(now),\"pending\":[{\"id\":\"a\",\"name\":\"A\",\"order\":0,\"due\":\"nan\",\"attempts\":0}]}"
+        XCTAssertNil(JobStore.decodeQueue(Data(nanDue.utf8)), "due=nan must make the queue corrupt")
+        let nanTick = "{\"version\":2,\"started\":\(now),\"last_tick\":\"nan\",\"pending\":[]}"
+        XCTAssertNil(JobStore.decodeQueue(Data(nanTick.utf8)))
+        let infDue = "{\"version\":2,\"started\":1,\"last_tick\":1,\"pending\":[{\"id\":\"a\",\"due\":\"inf\"}]}"
+        XCTAssertNil(JobStore.decodeQueue(Data(infDue.utf8)))
+
+        // Negative epoch timestamps are rejected.
+        XCTAssertNil(JobStore.decodeQueue(Data("{\"started\":-1,\"last_tick\":10,\"pending\":[]}".utf8)))
+        XCTAssertNil(JobStore.decodeQueue(Data("{\"started\":10,\"last_tick\":-5,\"pending\":[]}".utf8)))
+
+        // attempts must be non-negative and bounded; Int.max previously overflowed on failure.
+        let maxAttempts = "{\"pending\":[{\"id\":\"a\",\"attempts\":\(Int.max)}]}"
+        XCTAssertNil(JobStore.decodeQueue(Data(maxAttempts.utf8)), "attempts Int.max must be corrupt")
+        XCTAssertNil(JobStore.decodeQueue(Data("{\"pending\":[{\"id\":\"a\",\"attempts\":-1}]}".utf8)))
+        XCTAssertNil(JobStore.decodeQueue(Data("{\"pending\":[{\"id\":\"a\",\"attempts\":1001}]}".utf8)))
+        XCTAssertNotNil(JobStore.decodeQueue(Data("{\"pending\":[{\"id\":\"a\",\"attempts\":1000}]}".utf8)))
+
+        // order / parks ranges and field types.
+        XCTAssertNil(JobStore.decodeQueue(Data("{\"pending\":[{\"id\":\"a\",\"order\":-1}]}".utf8)))
+        XCTAssertNil(JobStore.decodeQueue(Data("{\"pending\":[{\"id\":\"a\",\"order\":1000001}]}".utf8)))
+        XCTAssertNil(JobStore.decodeQueue(Data("{\"pending\":[{\"id\":\"a\",\"parks\":-1}]}".utf8)))
+        XCTAssertNil(JobStore.decodeQueue(Data("{\"pending\":[{\"id\":\"a\",\"parks\":\(Int.max)}]}".utf8)))
+        XCTAssertNil(JobStore.decodeQueue(Data("{\"pending\":[{\"id\":\"a\",\"name\":123}]}".utf8)))
+        XCTAssertNil(JobStore.decodeQueue(Data("{\"colima_pending\":\"yes\",\"pending\":[]}".utf8)))
+        XCTAssertNotNil(JobStore.decodeQueue(Data("{\"pending\":[{\"id\":\"a\",\"order\":1000000,\"due\":0,\"attempts\":0,\"parks\":1}]}".utf8)))
+    }
+
+    func testDecodeQueueLegacyMissingFieldsGetDefaults() throws {
+        let legacy = #"{"pending":[{"id":"a"},{"id":"b","order":3,"due":42.5,"attempts":2,"parks":1}]}"#
+        let q = try XCTUnwrap(JobStore.decodeQueue(Data(legacy.utf8)))
+        XCTAssertEqual(q.version, 2)
+        XCTAssertEqual(q.started, 0)
+        XCTAssertEqual(q.lastTick, 0)
+        XCTAssertFalse(q.colimaPending)
+        XCTAssertFalse(q.gatewayPending)
+        XCTAssertEqual(q.pending[0], QueueJob(id: "a", name: "a", order: 0, due: 0, attempts: 0, parks: 0))
+        XCTAssertEqual(q.pending[1], QueueJob(id: "b", name: "b", order: 3, due: 42.5, attempts: 2, parks: 1))
+        let nanFree = Data("{\"on\":true,\"paused_jobs\":[],\"free_before\":\"nan\"}".utf8)
+        XCTAssertNil(JobStore.decodeState(nanFree))
+        let outOfRange = Data("{\"on\":true,\"paused_jobs\":[],\"free_after\":200}".utf8)
+        XCTAssertNil(JobStore.decodeState(outOfRange))
+        let negative = Data("{\"on\":true,\"paused_jobs\":[],\"free_before\":-1}".utf8)
+        XCTAssertNil(JobStore.decodeState(negative))
+    }
+
+    // MARK: P2: I/O error vs corrupt, safe delete, unique bad backups
+
+    func testDeleteFileRefusesDirectoryAndLeavesContents() throws {
+        let fixture = try makeFixture(colima: false)
+        let dir = fixture.env.queueFile
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let sentinel = dir.appendingPathComponent("sentinel.txt")
+        try "keep-me".write(to: sentinel, atomically: true, encoding: .utf8)
+        XCTAssertFalse(JobStore.deleteFile(dir), "deleteFile must refuse removing a directory")
+        XCTAssertEqual(try String(contentsOf: sentinel, encoding: .utf8), "keep-me")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path))
+    }
+
+    func testMoveToBadCreatesUniqueBackupsAndReportsFailure() throws {
+        let fixture = try makeFixture(colima: false)
+        let engine = fixture.engine
+        try "bad-one".write(to: fixture.env.queueFile, atomically: true, encoding: .utf8)
+        let first = engine.moveToBad(fixture.env.queueFile)
+        XCTAssertEqual(first, fixture.env.queueBadFile)
+        try "bad-two".write(to: fixture.env.queueFile, atomically: true, encoding: .utf8)
+        let second = engine.moveToBad(fixture.env.queueFile)
+        XCTAssertEqual(second?.path, fixture.env.queueBadFile.path + ".1")
+        XCTAssertEqual(fixture.readText(fixture.env.queueBadFile), "bad-one", "old backup must not be deleted")
+        XCTAssertEqual(fixture.readText(second!), "bad-two")
+
+        // Move failure must leave the source untouched and report nil.
+        try "cannot-move".write(to: fixture.env.queueFile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: fixture.env.stateDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fixture.env.stateDir.path) }
+        XCTAssertNil(engine.moveToBad(fixture.env.queueFile), "failed move must return nil")
+        XCTAssertEqual(fixture.readText(fixture.env.queueFile), "cannot-move")
+    }
+
+    func testCorruptStateMovesToBadButIOErrorKeepsFile() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha")])
+        // Corrupt decode: turnOn moves the file to a unique .bad backup and aborts.
+        try "garbage-state".write(to: fixture.env.stateFile, atomically: true, encoding: .utf8)
+        let corrupt = fixture.engine.turnOn()
+        XCTAssertFalse(corrupt.ok, corrupt.output)
+        XCTAssertTrue(corrupt.output.contains("unreadable"), corrupt.output)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.env.stateFile.path))
+        XCTAssertEqual(fixture.readText(fixture.env.stateBadFile), "garbage-state")
+
+        // I/O failure (permission denied): file is kept intact, nothing moved.
+        try "{\"on\":true,\"paused_jobs\":[]}".write(to: fixture.env.stateFile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: fixture.env.stateFile.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fixture.env.stateFile.path) }
+        let ioOn = fixture.engine.turnOn()
+        XCTAssertFalse(ioOn.ok, ioOn.output)
+        XCTAssertTrue(ioOn.output.contains("could not read state file"), ioOn.output)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.env.stateFile.path), "unreadable file must be kept")
+        let ioOff = fixture.engine.turnOff(now: true)
+        XCTAssertFalse(ioOff.ok, ioOff.output)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.env.stateFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.env.stateBadFile.path + ".1"))
+    }
+
+    func testFlushCorruptQueueKeepsUniqueBackupsAndReportsMoveFailure() throws {
+        let fixture = try makeFixture(colima: false)
+        let engine = fixture.engine
+        try "bad-q1".write(to: fixture.env.queueFile, atomically: true, encoding: .utf8)
+        let first = engine.resumeQueueNow()
+        XCTAssertTrue(first.ok, first.output)
+        XCTAssertTrue(first.output.contains("moved to"), first.output)
+        XCTAssertEqual(fixture.readText(fixture.env.queueBadFile), "bad-q1")
+
+        try "bad-q2".write(to: fixture.env.queueFile, atomically: true, encoding: .utf8)
+        let second = engine.resumeQueueNow()
+        XCTAssertTrue(second.ok, second.output)
+        XCTAssertEqual(fixture.readText(fixture.env.queueBadFile), "bad-q1", "earlier backup preserved")
+        XCTAssertEqual(fixture.readText(URL(fileURLWithPath: fixture.env.queueBadFile.path + ".1")), "bad-q2")
+
+        // Move failure: report failure truthfully and keep the corrupt queue in place.
+        try "bad-q3".write(to: fixture.env.queueFile, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: fixture.env.stateDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fixture.env.stateDir.path) }
+        let failed = engine.resumeQueueNow()
+        XCTAssertFalse(failed.ok, failed.output)
+        XCTAssertTrue(failed.output.contains("could not be moved aside"), failed.output)
+        XCTAssertFalse(failed.output.contains("moved to"), failed.output)
+        XCTAssertEqual(fixture.readText(fixture.env.queueFile), "bad-q3")
+    }
 }

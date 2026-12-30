@@ -78,14 +78,50 @@ enum JobStore {
     private struct JobsWrapper: Decodable {
         let jobs: [JobInfo]
     }
+    /// Distinguishes a missing file, a readable file, malformed content and an I/O failure.
+    /// Callers must never treat `.ioError` like `.corrupt` (an unreadable file is kept intact).
+    enum LoadOutcome<T> {
+        case missing
+        case ok(T)
+        case corrupt
+        case ioError(String)
+    }
+    private enum ReadFailure {
+        case missing
+        case io(String)
+    }
+    private static func readData(_ url: URL) -> (data: Data?, failure: ReadFailure?) {
+        do {
+            return (try Data(contentsOf: url), nil)
+        } catch {
+            let ns = error as NSError
+            if ns.domain == NSCocoaErrorDomain && (ns.code == NSFileReadNoSuchFileError || ns.code == NSFileNoSuchFileError) {
+                return (nil, .missing)
+            }
+            if ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT) {
+                return (nil, .missing)
+            }
+            if ns.domain == NSPOSIXErrorDomain && ns.code == Int(EISDIR) {
+                return (nil, .io("path is a directory"))
+            }
+            return (nil, .io(error.localizedDescription))
+        }
+    }
     /// Load cron jobs from jobs.json. Missing or corrupt files yield an empty list.
     static func loadJobs(_ env: HermesEnv) -> [JobInfo] {
         loadJobsChecked(env) ?? []
     }
-    /// Like loadJobs, but distinguishes a valid empty list from an unreadable/corrupt file (nil).
+    /// Full jobs.json read result: missing vs valid (possibly empty) vs corrupt vs I/O error.
     /// Duplicate ids are collapsed to the first entry so they can never poison the restore queue.
-    static func loadJobsChecked(_ env: HermesEnv) -> [JobInfo]? {
-        guard let data = try? Data(contentsOf: env.jobsFile) else { return nil }
+    static func loadJobsResult(_ env: HermesEnv) -> LoadOutcome<[JobInfo]> {
+        let read = readData(env.jobsFile)
+        if let failure = read.failure {
+            switch failure {
+            case .missing: return .missing
+            case .io(let why): return .ioError(why)
+            }
+        }
+        guard let data = read.data else { return .corrupt }
         let dec = JSONDecoder()
         let jobs: [JobInfo]
         if let wrapped = try? dec.decode(JobsWrapper.self, from: data) {
@@ -93,10 +129,15 @@ enum JobStore {
         } else if let list = try? dec.decode([JobInfo].self, from: data) {
             jobs = list
         } else {
-            return nil
+            return .corrupt
         }
         var seen = Set<String>()
-        return jobs.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+        return .ok(jobs.filter { !$0.id.isEmpty && seen.insert($0.id).inserted })
+    }
+    /// Like loadJobs, but distinguishes a valid empty list from an unreadable/corrupt file (nil).
+    static func loadJobsChecked(_ env: HermesEnv) -> [JobInfo]? {
+        if case .ok(let jobs) = loadJobsResult(env) { return jobs }
+        return nil
     }
     // MARK: Protect list
     static func loadProtect(_ env: HermesEnv) -> ProtectList {
@@ -165,21 +206,45 @@ enum JobStore {
         }
         if let rawGuard = obj["guard_enabled"], !(rawGuard is Bool) { return nil }
         if let rawSession = obj["session_id"], !(rawSession is String) { return nil }
+        if let rawSince = obj["since"], !(rawSince is String) { return nil }
+        if obj["colima_stopped"] != nil && !(obj["colima_stopped"] is Bool) { return nil }
+        if obj["hermes_gateway_suspended"] != nil && !(obj["hermes_gateway_suspended"] is Bool) { return nil }
+        var freeBefore: Int?
+        if obj["free_before"] != nil {
+            guard let v = intValue(obj["free_before"]), (0...100).contains(v) else { return nil }
+            freeBefore = v
+        }
+        var freeAfter: Int?
+        if obj["free_after"] != nil {
+            guard let v = intValue(obj["free_after"]), (0...100).contains(v) else { return nil }
+            freeAfter = v
+        }
         return GameState(
             on: on,
             since: (obj["since"] as? String) ?? "",
             pausedJobs: paused,
             colimaStopped: (obj["colima_stopped"] as? Bool) ?? false,
-            freeBefore: intValue(obj["free_before"]),
-            freeAfter: intValue(obj["free_after"]),
+            freeBefore: freeBefore,
+            freeAfter: freeAfter,
             gatewaySuspended: (obj["hermes_gateway_suspended"] as? Bool) ?? false,
             guardEnabled: obj["guard_enabled"] as? Bool,
             sessionId: (obj["session_id"] as? String) ?? ""
         )
     }
+    static func loadStateOutcome(_ env: HermesEnv) -> LoadOutcome<GameState> {
+        let read = readData(env.stateFile)
+        if let failure = read.failure {
+            switch failure {
+            case .missing: return .missing
+            case .io(let why): return .ioError(why)
+            }
+        }
+        guard let data = read.data else { return .corrupt }
+        return decodeState(data).map { .ok($0) } ?? .corrupt
+    }
     static func loadState(_ env: HermesEnv) -> GameState? {
-        guard let data = try? Data(contentsOf: env.stateFile) else { return nil }
-        return decodeState(data)
+        if case .ok(let state) = loadStateOutcome(env) { return state }
+        return nil
     }
     /// Test-only fault injection: when the closure returns true the write is reported as failed.
     /// Never set in production code.
@@ -221,10 +286,25 @@ enum JobStore {
     }
     /// Strict: every pending entry must be an object with a non-empty id, otherwise the whole
     /// queue is treated as corrupt (nil) so the worker moves it aside instead of dropping jobs.
+    static let maxStoredTime: Double = 4_000_000_000 // generous epoch upper bound (year ~2096)
+    static let maxStoredAttempts = 1000
+    static let maxStoredOrder = 1_000_000
     static func decodeQueue(_ data: Data) -> RestoreQueue? {
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-        let started = doubleValue(obj["started"]) ?? 0
-        let lastTick = doubleValue(obj["last_tick"]) ?? started
+        if obj["colima_pending"] != nil && !(obj["colima_pending"] is Bool) { return nil }
+        if obj["hermes_gateway_pending"] != nil && !(obj["hermes_gateway_pending"] is Bool) { return nil }
+        func timeValue(_ key: String, default fallback: Double) -> Double? {
+            guard let raw = obj[key] else { return fallback }
+            guard let d = doubleValue(raw), d.isFinite, d >= 0, d <= maxStoredTime else { return nil }
+            return d
+        }
+        guard let started = timeValue("started", default: 0),
+              let lastTick = timeValue("last_tick", default: started) else { return nil }
+        var version = 2
+        if obj["version"] != nil {
+            guard let v = intValue(obj["version"]) else { return nil }
+            version = v
+        }
         let colima = (obj["colima_pending"] as? Bool) ?? false
         let gateway = (obj["hermes_gateway_pending"] as? Bool) ?? false
         guard let rawPending = obj["pending"] as? [Any] else { return nil }
@@ -233,19 +313,40 @@ enum JobStore {
         for (index, element) in rawPending.enumerated() {
             guard let item = element as? [String: Any],
                   let id = item["id"] as? String, !id.isEmpty else { return nil }
+            if let rawName = item["name"], !(rawName is NSNull), !(rawName is String) { return nil }
             if !seen.insert(id).inserted { continue } // duplicate id: keep the first entry
             let name = (item["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? id
+            var order = index
+            if item["order"] != nil {
+                guard let o = intValue(item["order"]), o >= 0, o <= maxStoredOrder else { return nil }
+                order = o
+            }
+            var due = 0.0
+            if item["due"] != nil {
+                guard let d = doubleValue(item["due"]), d.isFinite, d >= 0, d <= maxStoredTime else { return nil }
+                due = d
+            }
+            var attempts = 0
+            if item["attempts"] != nil {
+                guard let a = intValue(item["attempts"]), a >= 0, a <= maxStoredAttempts else { return nil }
+                attempts = a
+            }
+            var parks = 0
+            if item["parks"] != nil {
+                guard let p = intValue(item["parks"]), p >= 0, p <= maxStoredAttempts else { return nil }
+                parks = p
+            }
             pending.append(QueueJob(
                 id: id,
                 name: name,
-                order: intValue(item["order"]) ?? index,
-                due: doubleValue(item["due"]) ?? 0,
-                attempts: intValue(item["attempts"]) ?? 0,
-                parks: intValue(item["parks"]) ?? 0
+                order: order,
+                due: due,
+                attempts: attempts,
+                parks: parks
             ))
         }
         return RestoreQueue(
-            version: intValue(obj["version"]) ?? 2,
+            version: version,
             started: started,
             lastTick: lastTick,
             colimaPending: colima,
@@ -253,9 +354,20 @@ enum JobStore {
             gatewayPending: gateway
         )
     }
+    static func loadQueueOutcome(_ env: HermesEnv) -> LoadOutcome<RestoreQueue> {
+        let read = readData(env.queueFile)
+        if let failure = read.failure {
+            switch failure {
+            case .missing: return .missing
+            case .io(let why): return .ioError(why)
+            }
+        }
+        guard let data = read.data else { return .corrupt }
+        return decodeQueue(data).map { .ok($0) } ?? .corrupt
+    }
     static func loadQueue(_ env: HermesEnv) -> RestoreQueue? {
-        guard let data = try? Data(contentsOf: env.queueFile) else { return nil }
-        return decodeQueue(data)
+        if case .ok(let queue) = loadQueueOutcome(env) { return queue }
+        return nil
     }
     @discardableResult
     static func saveQueue(_ env: HermesEnv, _ queue: RestoreQueue) -> Bool {
@@ -269,7 +381,10 @@ enum JobStore {
     static func deleteFile(_ url: URL) -> Bool {
         if let fail = testFailDeleteFile, fail(url) { return false }
         let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else { return true }
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return true }
+        // Never recursively remove a directory (removeItem is recursive): refuse it outright.
+        if isDirectory.boolValue { return false }
         do {
             try fm.removeItem(at: url)
         } catch {

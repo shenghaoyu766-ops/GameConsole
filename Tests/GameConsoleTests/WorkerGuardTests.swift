@@ -861,4 +861,92 @@ final class WorkerGuardTests: GameConsoleTestCase {
         XCTAssertFalse(second.selfLogText.contains("--guard"), second.selfLogText)
     }
 
+
+    // MARK: P2: jobs.json missing/corrupt backoff and hook-only workers
+
+    func testWorkerKeepsDueCronJobWhenJobsMissingThenResumesOnceWhenItReappears() throws {
+        let fixture = try makeFixture(colima: false)
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(version: 2, started: now, lastTick: now, colimaPending: false,
+                                        pending: [QueueJob(id: "a", name: "Alpha", order: 0, due: now - 5, attempts: 0)]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.env.jobsFile.path))
+        let engine = fixture.engine
+        let done = DispatchSemaphore(value: 0)
+        let rcBox = LockedArray<Int32>(repeating: -99, count: 1)
+        DispatchQueue.global().async {
+            rcBox.set(0, engine.runRestoreWorker())
+            done.signal()
+        }
+        XCTAssertTrue(fixture.waitUntil(timeout: 3) {
+            fixture.queueLogText.contains("jobs.json unreadable")
+        }, fixture.queueLogText)
+        XCTAssertEqual(JobStore.loadQueue(fixture.env)?.pending.map { $0.id }, ["a"],
+                       "an unconfirmable cron job must be kept while jobs.json is missing")
+        XCTAssertFalse(fixture.calls.contains("cron resume a"))
+
+        try fixture.writeJobs([jobFixture("a", "Alpha", enabled: false, state: "paused")])
+        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(rcBox.values[0], 0)
+        XCTAssertEqual(fixture.calls.components(separatedBy: "cron resume a").count - 1, 1,
+                       "job must be resumed exactly once after jobs.json returns: \(fixture.calls)")
+        XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, true)
+        XCTAssertNil(JobStore.loadQueue(fixture.env))
+    }
+
+    func testWorkerKeepsDueCronJobWhenJobsCorruptThenResumesOnceWhenFixed() throws {
+        let fixture = try makeFixture(colima: false)
+        try "not json {{{".write(to: fixture.env.jobsFile, atomically: true, encoding: .utf8)
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(version: 2, started: now, lastTick: now, colimaPending: false,
+                                        pending: [QueueJob(id: "a", name: "Alpha", order: 0, due: now - 5, attempts: 0)]))
+        let engine = fixture.engine
+        let done = DispatchSemaphore(value: 0)
+        let rcBox = LockedArray<Int32>(repeating: -99, count: 1)
+        DispatchQueue.global().async {
+            rcBox.set(0, engine.runRestoreWorker())
+            done.signal()
+        }
+        XCTAssertTrue(fixture.waitUntil(timeout: 3) {
+            fixture.queueLogText.contains("jobs.json unreadable")
+        }, fixture.queueLogText)
+        Thread.sleep(forTimeInterval: 0.4)
+        XCTAssertEqual(JobStore.loadQueue(fixture.env)?.pending.map { $0.id }, ["a"])
+        XCTAssertFalse(fixture.calls.contains("cron resume a"))
+
+        try fixture.writeJobs([jobFixture("a", "Alpha", enabled: false, state: "paused")])
+        XCTAssertEqual(done.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(rcBox.values[0], 0)
+        XCTAssertEqual(fixture.calls.components(separatedBy: "cron resume a").count - 1, 1,
+                       "job must be resumed exactly once: \(fixture.calls)")
+        XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, true)
+        XCTAssertNil(JobStore.loadQueue(fixture.env))
+    }
+
+    func testWorkerResumesHookWithoutReadingCorruptJobsFile() throws {
+        let fixture = try makeFixture(colima: false)
+        _ = fixture.engine
+        let hookLog = fixture.root.appendingPathComponent("hook-provider.log")
+        let hook = fixture.root.appendingPathComponent("hook-provider.sh")
+        try "#!/bin/sh\necho \"$1\" >> '\(hookLog.path)'\nexit 0\n"
+            .write(to: hook, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook.path)
+        let catalog: [String: Any] = [
+            "version": 1, "replace_builtin": true,
+            "providers": [["id": "demo", "name": "Demo Hook", "kind": "scheduler",
+                           "commands": [hook.path], "pause": [hook.path, "pause"],
+                           "resume": [hook.path, "resume"]]],
+        ]
+        try JSONSerialization.data(withJSONObject: catalog).write(to: fixture.env.agentCatalogFile)
+        try "not json".write(to: fixture.env.jobsFile, atomically: true, encoding: .utf8)
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(version: 2, started: now, lastTick: now, colimaPending: false,
+                                        pending: [QueueJob(id: "provider:demo", name: "Demo Hook", order: 0,
+                                                           due: now - 5, attempts: 0)]))
+        let rc = runWorkerInBackground(fixture.engine, timeout: 15)
+        XCTAssertEqual(rc, 0)
+        XCTAssertEqual(fixture.readText(hookLog).trimmingCharacters(in: .whitespacesAndNewlines), "resume")
+        XCTAssertFalse(fixture.queueLogText.contains("jobs.json unreadable"),
+                       "a hooks-only queue must not read or report jobs.json: \(fixture.queueLogText)")
+        XCTAssertNil(JobStore.loadQueue(fixture.env))
+    }
 }

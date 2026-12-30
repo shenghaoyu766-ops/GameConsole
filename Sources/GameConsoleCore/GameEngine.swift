@@ -118,29 +118,34 @@ public final class GameEngine {
                 return ActionResult(ok: ok, output: lines.joined(separator: "\n"))
             }
             let stateExistsBefore = fm.fileExists(atPath: env.stateFile.path)
-            if stateExistsBefore {
-                if let existing = JobStore.loadState(env), existing.on {
-                    var out = ["game mode is already on (state: \(env.stateFile.path)). run \"game-mode off\" first."]
-                    // Re-arm only when the session was entered with the cron guard enabled:
-                    // flipping the preference later must not add a guard to an old session.
-                    let entryGuardEnabled = existing.guardEnabled ?? settings.pauseCron
-                    if !guardRunning(), entryGuardEnabled, fm.fileExists(atPath: env.jobsFile.path) {
-                        if dryRun {
-                            out.append("plan  re-arm guard")
-                        } else {
-                            let pid = ProcessRunner.spawnDetached(selfExecutable, args: ["--guard"], env: env)
-                            out.append(pid > 0 ? "guard was not running; re-armed" : "error  guard was not running and could not be started")
-                            if pid <= 0 {
-                                appendAction(["error  guard was not running and could not be started"])
-                                return ActionResult(ok: false, output: out.joined(separator: "\n"))
-                            }
+            var corruptState = false
+            switch JobStore.loadStateOutcome(env) {
+            case .ok(let existing) where existing.on:
+                var out = ["game mode is already on (state: \(env.stateFile.path)). run \"game-mode off\" first."]
+                // Re-arm only when the session was entered with the cron guard enabled:
+                // flipping the preference later must not add a guard to an old session.
+                let entryGuardEnabled = existing.guardEnabled ?? settings.pauseCron
+                if !guardRunning(), entryGuardEnabled, fm.fileExists(atPath: env.jobsFile.path) {
+                    if dryRun {
+                        out.append("plan  re-arm guard")
+                    } else {
+                        let pid = ProcessRunner.spawnDetached(selfExecutable, args: ["--guard"], env: env)
+                        out.append(pid > 0 ? "guard was not running; re-armed" : "error  guard was not running and could not be started")
+                        if pid <= 0 {
+                            appendAction(["error  guard was not running and could not be started"])
+                            return ActionResult(ok: false, output: out.joined(separator: "\n"))
                         }
                     }
-                    return ActionResult(ok: true, output: out.joined(separator: "\n"))
                 }
-                if JobStore.loadState(env) == nil {
-                    return ActionResult(ok: false, output: "error: state file is unreadable: \(env.stateFile.path). Run \"game-mode off\" to clear it.")
-                }
+                return ActionResult(ok: true, output: out.joined(separator: "\n"))
+            case .ok:
+                break // stale on:false state cleaned after the worker stop
+            case .missing:
+                break
+            case .corrupt:
+                corruptState = true
+            case .ioError(let why):
+                return ActionResult(ok: false, output: "error: could not read state file \(env.stateFile.path): \(why); nothing changed.")
             }
             // Hermes is optional: without cron/jobs.json (or with cron disabled in settings) the
             // console still unloads local models and stops colima. Only a present-but-unreadable
@@ -182,15 +187,21 @@ public final class GameEngine {
             var protect = preValidated.protect
 
             // Read the restore queue (read-only) for planning/validation before any side effect.
-            func readAdoptedQueue() -> (exists: Bool, adopted: [PausedJob], colima: Bool, gateway: Bool, unreadable: Bool) {
+            func readAdoptedQueue() -> (exists: Bool, adopted: [PausedJob], colima: Bool, gateway: Bool, unreadable: Bool, readError: String?) {
                 let exists = fm.fileExists(atPath: env.queueFile.path)
-                guard exists else { return (false, [], false, false, false) }
-                if let q = JobStore.loadQueue(env) {
+                guard exists else { return (false, [], false, false, false, nil) }
+                switch JobStore.loadQueueOutcome(env) {
+                case .ok(let q):
                     let list = dedupePaused(q.pending.sorted { $0.order < $1.order }
                         .map { PausedJob(id: $0.id, name: $0.name) })
-                    return (true, list, q.colimaPending, q.gatewayPending, false)
+                    return (true, list, q.colimaPending, q.gatewayPending, false, nil)
+                case .corrupt:
+                    return (true, [], false, false, true, nil)
+                case .missing:
+                    return (false, [], false, false, false, nil)
+                case .ioError(let why):
+                    return (true, [], false, false, false, why)
                 }
-                return (true, [], false, false, true)
             }
             var queueInfo = readAdoptedQueue()
             var adopted = queueInfo.adopted
@@ -198,6 +209,23 @@ public final class GameEngine {
             var adoptedGatewayPending = queueInfo.gateway
             var queueUnreadable = queueInfo.unreadable
             var queueExists = queueInfo.exists
+            if let readError = queueInfo.readError {
+                return ActionResult(ok: false, output: "error: could not read restore queue \(env.queueFile.path): \(readError); nothing changed.")
+            }
+            if corruptState {
+                let base = "error: state file is unreadable: \(env.stateFile.path)"
+                if dryRun { return ActionResult(ok: false, output: base + ". Run \"game-mode off\" to clear it.") }
+                if stateExistsBefore {
+                    guard stopWorker(waitUpTo: 1.5) else {
+                        log("warn  restore worker did not stop; state left untouched")
+                        return finish(false)
+                    }
+                }
+                if let moved = moveToBad(env.stateFile, badBase: env.stateBadFile) {
+                    return ActionResult(ok: false, output: "\(base); moved the corrupt file to \(moved.path).")
+                }
+                return ActionResult(ok: false, output: "\(base); could not move it aside; nothing changed.")
+            }
             let sampler = Sampler()
             let before = sampler.freeMemoryPercent()
             let beforeStr = before.map { "\($0)%" } ?? "unknown"
@@ -277,14 +305,22 @@ public final class GameEngine {
             // removal) while we were stopping it. Re-read state/jobs/queue before deciding what
             // to pause and adopt so a resumed hook is never treated as still paused.
             if fm.fileExists(atPath: env.stateFile.path) {
-                if let fresh = JobStore.loadState(env), fresh.on {
+                switch JobStore.loadStateOutcome(env) {
+                case .ok(let fresh) where fresh.on:
                     return ActionResult(ok: true, output: "game mode is already on (state: \(env.stateFile.path)). run \"game-mode off\" first.")
-                }
-                if JobStore.loadState(env) == nil {
-                    return failAfterStop("error: state file is unreadable: \(env.stateFile.path). Run \"game-mode off\" to clear it.")
-                }
-                if !JobStore.deleteFile(env.stateFile) {
-                    return failAfterStop("error: could not clear stale state file: \(env.stateFile.path); nothing changed.")
+                case .ok:
+                    if !JobStore.deleteFile(env.stateFile) {
+                        return failAfterStop("error: could not clear stale state file: \(env.stateFile.path); nothing changed.")
+                    }
+                case .missing:
+                    break
+                case .corrupt:
+                    if let moved = moveToBad(env.stateFile, badBase: env.stateBadFile) {
+                        return failAfterStop("error: state file is unreadable: \(env.stateFile.path); moved the corrupt file to \(moved.path).")
+                    }
+                    return failAfterStop("error: state file is unreadable: \(env.stateFile.path); could not move it aside.")
+                case .ioError(let why):
+                    return failAfterStop("error: could not read state file \(env.stateFile.path): \(why); nothing changed.")
                 }
             }
             let freshResult = loadJobsAndProtect()
@@ -299,10 +335,16 @@ public final class GameEngine {
             adoptedColimaPending = queueInfo.colima
             adoptedGatewayPending = queueInfo.gateway
             queueUnreadable = queueInfo.unreadable
+            if let readError = queueInfo.readError {
+                return failAfterStop("error: could not read restore queue \(env.queueFile.path): \(readError); nothing changed.")
+            }
             if queueUnreadable {
-                moveToBad(env.queueFile)
-                log("warn  unreadable restore queue moved to \(env.queueBadFile.path)")
-                queueUnreadable = false
+                if let moved = moveToBad(env.queueFile) {
+                    log("warn  unreadable restore queue moved to \(moved.path)")
+                    queueUnreadable = false
+                } else {
+                    return failAfterStop("error: could not move unreadable restore queue aside: \(env.queueFile.path)")
+                }
             }
             let protectedIds = Set(protect.protectedIds)
             let protectedNames = Set(protect.protectedNames)
@@ -535,7 +577,26 @@ public final class GameEngine {
                 appendAction(lines)
                 return ActionResult(ok: ok, output: lines.joined(separator: "\n"))
             }
-            if !fm.fileExists(atPath: env.stateFile.path) {
+            func handleNotOn(prefix: String, nothingMessage: String? = nil) -> ActionResult {
+                if fm.fileExists(atPath: env.queueFile.path) {
+                    if immediate { return flushQueue(progress: progress) }
+                    if workerRunning() {
+                        return ActionResult(ok: true, output: "\(prefix)\nrestore worker already running.")
+                    }
+                    let pid = ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env)
+                    let tail = pid > 0 ? "restore worker re-armed."
+                        : "could not re-arm restore worker (use: game-mode off --now)."
+                    return ActionResult(ok: pid > 0, output: "\(prefix)\n\(tail)")
+                }
+                return ActionResult(ok: true, output: nothingMessage ?? prefix)
+            }
+            let stateOutcome = JobStore.loadStateOutcome(env)
+            if case .ioError(let why) = stateOutcome {
+                let message = "error: could not read state file \(env.stateFile.path): \(why); state kept — try again."
+                appendAction([message])
+                return ActionResult(ok: false, output: message)
+            }
+            if case .missing = stateOutcome {
                 if fm.fileExists(atPath: env.queueFile.path) {
                     if immediate { return flushQueue(progress: progress) }
                     if workerRunning() {
@@ -548,38 +609,53 @@ public final class GameEngine {
                 }
                 return ActionResult(ok: true, output: "game mode is not on; nothing to restore.")
             }
-            let loaded = JobStore.loadState(env)
-            guard let state = loaded, state.on else {
-                let unreadable = (loaded == nil)
+            if case .corrupt = stateOutcome {
+                guard stopWorker(waitUpTo: 1.5) else {
+                    let message = "warn  restore worker did not stop; state and queue left untouched"
+                    appendAction([message])
+                    return ActionResult(ok: false, output: message)
+                }
+                guard let moved = moveToBad(env.stateFile, badBase: env.stateBadFile) else {
+                    let message = "error: could not move unreadable state file aside: \(env.stateFile.path); try again."
+                    appendAction([message])
+                    return ActionResult(ok: false, output: message)
+                }
+                let note = "warn  unreadable state file moved to \(moved.path); check `hermes cron list` for jobs it may have paused."
+                let result = handleNotOn(prefix: note)
+                appendAction([note])
+                return result
+            }
+            guard case .ok(let loadedState) = stateOutcome else {
+                return ActionResult(ok: false, output: "error: could not read state file: \(env.stateFile.path)")
+            }
+            let state: GameState
+            if loadedState.on {
+                state = loadedState
+            } else {
+                guard stopWorker(waitUpTo: 1.5) else {
+                    log("warn  restore worker did not stop; state and queue left untouched")
+                    return finish(false)
+                }
                 guard JobStore.deleteFile(env.stateFile) else {
                     let message = "error: could not remove state file: \(env.stateFile.path); try again."
                     appendAction([message])
                     return ActionResult(ok: false, output: message)
                 }
-                if unreadable {
-                    appendAction(["warn  unreadable state file removed; check `hermes cron list`"])
-                }
-                let prefix = unreadable
-                    ? "warn  state file was unreadable and has been removed; check `hermes cron list` for jobs it may have paused."
-                    : "game mode is not on;"
-                if fm.fileExists(atPath: env.queueFile.path) {
-                    if immediate { return flushQueue(progress: progress) }
-                    if workerRunning() {
-                        return ActionResult(ok: true, output: "\(prefix)\nrestore worker already running.")
-                    }
-                    let pid = ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env)
-                    let tail = pid > 0 ? "restore worker re-armed."
-                        : "could not re-arm restore worker (use: game-mode off --now)."
-                    return ActionResult(ok: pid > 0, output: "\(prefix)\n\(tail)")
-                }
-                return ActionResult(ok: true, output: unreadable ? prefix : "game mode is not on; nothing to restore.")
+                return handleNotOn(prefix: "game mode is not on;", nothingMessage: "game mode is not on; nothing to restore.")
             }
+            let needsCronLookup = state.pausedJobs.contains { !ProviderHook.isProviderJob($0.id) }
             let jobs: [JobInfo]
-            if fm.fileExists(atPath: env.jobsFile.path) {
-                guard let loaded = JobStore.loadJobsChecked(env) else {
+            if needsCronLookup {
+                switch JobStore.loadJobsResult(env) {
+                case .ok(let loaded):
+                    jobs = loaded
+                case .missing:
+                    jobs = []
+                case .corrupt:
                     return ActionResult(ok: false, output: "error: could not read \(env.jobsFile.path); state kept — try again.")
+                case .ioError(let why):
+                    return ActionResult(ok: false, output: "error: could not read \(env.jobsFile.path): \(why); state kept — try again.")
                 }
-                jobs = loaded
             } else {
                 jobs = []
             }
@@ -656,7 +732,7 @@ public final class GameEngine {
                     let base = staggerBase()
                     let pending = failed.enumerated().map { index, pj in
                         QueueJob(id: pj.id, name: pj.name, order: index,
-                                 due: start + Double(base * (index + 1)), attempts: 0)
+                                 due: start + GameEngine.staggerOffset(base: base, index: index), attempts: 0)
                     }
                     let queue = RestoreQueue(version: 2, started: start, lastTick: start,
                                              colimaPending: colimaPending, pending: pending,
@@ -730,7 +806,7 @@ public final class GameEngine {
             let base = staggerBase()
             let pending = candidates.enumerated().map { index, pj in
                 QueueJob(id: pj.id, name: pj.name, order: index,
-                         due: start + Double(base * (index + 1)), attempts: 0)
+                         due: start + GameEngine.staggerOffset(base: base, index: index), attempts: 0)
             }
             let queue = RestoreQueue(version: 2, started: start, lastTick: start,
                                      colimaPending: colimaPending, pending: pending,
@@ -789,22 +865,40 @@ public final class GameEngine {
             log("restore queue cleared (0 resumed)")
             return finish(true)
         }
-        guard let queue = JobStore.loadQueue(env) else {
-            moveToBad(env.queueFile)
-            let message = "restore queue unreadable; moved to \(env.queueBadFile.path)"
+        let queue: RestoreQueue
+        switch JobStore.loadQueueOutcome(env) {
+        case .ok(let q):
+            queue = q
+        case .missing:
+            log("restore queue cleared (0 resumed)")
+            return finish(true)
+        case .corrupt:
+            if let moved = moveToBad(env.queueFile) {
+                let message = "restore queue unreadable; moved to \(moved.path)"
+                appendAction([message])
+                return ActionResult(ok: true, output: message)
+            }
+            let message = "error: restore queue unreadable and could not be moved aside: \(env.queueFile.path)"
             appendAction([message])
-            return ActionResult(ok: true, output: message)
+            return ActionResult(ok: false, output: message)
+        case .ioError(let why):
+            rearmWorkerIfQueueExists(log: log)
+            return ActionResult(ok: false, output: "error: could not read restore queue \(env.queueFile.path): \(why); queue kept — try again.")
         }
+        let needsCronLookup = queue.pending.contains { !ProviderHook.isProviderJob($0.id) }
         let jobs: [JobInfo]
-        if queue.pending.contains(where: { !ProviderHook.isProviderJob($0.id) }) {
-            if fm.fileExists(atPath: env.jobsFile.path) {
-                guard let loaded = JobStore.loadJobsChecked(env) else {
-                    rearmWorkerIfQueueExists(log: log)
-                    return ActionResult(ok: false, output: "error: could not read \(env.jobsFile.path); restore queue kept — try again.")
-                }
+        if needsCronLookup {
+            switch JobStore.loadJobsResult(env) {
+            case .ok(let loaded):
                 jobs = loaded
-            } else {
+            case .missing:
                 jobs = []
+            case .corrupt:
+                rearmWorkerIfQueueExists(log: log)
+                return ActionResult(ok: false, output: "error: could not read \(env.jobsFile.path); restore queue kept — try again.")
+            case .ioError(let why):
+                rearmWorkerIfQueueExists(log: log)
+                return ActionResult(ok: false, output: "error: could not read \(env.jobsFile.path): \(why); restore queue kept — try again.")
             }
         } else {
             jobs = []
@@ -825,15 +919,15 @@ public final class GameEngine {
         }
         // Verify job state once more immediately before actually resuming.
         var verifiedJobs = jobs
-        if queue.pending.contains(where: { !ProviderHook.isProviderJob($0.id) }) {
-            if fm.fileExists(atPath: env.jobsFile.path) {
-                guard let fresh = JobStore.loadJobsChecked(env) else {
-                    rearmWorkerIfQueueExists(log: log)
-                    return ActionResult(ok: false, output: "error: could not read \(env.jobsFile.path); restore queue kept — try again.")
-                }
+        if needsCronLookup {
+            switch JobStore.loadJobsResult(env) {
+            case .ok(let fresh):
                 verifiedJobs = fresh
-            } else {
+            case .missing:
                 verifiedJobs = []
+            case .corrupt, .ioError:
+                rearmWorkerIfQueueExists(log: log)
+                return ActionResult(ok: false, output: "error: could not read \(env.jobsFile.path); restore queue kept — try again.")
             }
         }
         var jobByID: [String: JobInfo] = [:]
@@ -889,7 +983,7 @@ public final class GameEngine {
             let base = staggerBase()
             let pending = failed.enumerated().map { index, pj in
                 QueueJob(id: pj.id, name: pj.name, order: index,
-                         due: start + Double(base * (index + 1)), attempts: 0)
+                         due: start + GameEngine.staggerOffset(base: base, index: index), attempts: 0)
             }
             let retry = RestoreQueue(version: 2, started: start, lastTick: start,
                                      colimaPending: colimaStillPending, pending: pending,
@@ -963,12 +1057,19 @@ public final class GameEngine {
         formatter.timeZone = TimeZone.current
         return formatter.string(from: date)
     }
+    static let maxStaggerSeconds = 3600
     func staggerBase() -> Int {
         let raw = ProcessInfo.processInfo.environment["GAMECONSOLE_STAGGER_SECONDS"]
         if let parsed = raw.flatMap({ Int($0.trimmingCharacters(in: .whitespaces)) }) {
-            return max(1, parsed)
+            return min(max(1, parsed), Self.maxStaggerSeconds)
         }
-        return max(1, SettingsStore.load(env).staggerSeconds)
+        return min(max(1, SettingsStore.load(env).staggerSeconds), Self.maxStaggerSeconds)
+    }
+    /// Overflow-safe stagger offset: Double multiplication never overflows Int even for huge
+    /// environment values; the base is capped and index stays small.
+    static func staggerOffset(base: Int, index: Int) -> Double {
+        let capped = min(max(1, base), maxStaggerSeconds)
+        return Double(capped) * Double(max(0, index) + 1)
     }
     func withOpLock(_ body: () -> ActionResult) -> ActionResult {
         ensureStateDir()
@@ -996,12 +1097,27 @@ public final class GameEngine {
     func freeMemoryString() -> String {
         Sampler().freeMemoryPercent().map { "\($0)%" } ?? "unknown"
     }
-    func moveToBad(_ url: URL) {
+    /// Move an unparseable file aside to a unique `.bad` backup. Existing backups are never
+    /// deleted; the move result is checked and the destination is returned on success (nil when
+    /// the source could not be moved and must stay where it is).
+    @discardableResult
+    func moveToBad(_ url: URL, badBase: URL? = nil) -> URL? {
         let fm = FileManager.default
-        let bad = env.queueBadFile
-        if bad == url { return }
-        try? fm.removeItem(at: bad)
-        try? fm.moveItem(at: url, to: bad)
+        let base = badBase ?? env.queueBadFile
+        if base == url { return nil }
+        var destination = base
+        var suffix = 1
+        while fm.fileExists(atPath: destination.path) {
+            guard suffix <= 1000 else { return nil }
+            destination = URL(fileURLWithPath: base.path + ".\(suffix)")
+            suffix += 1
+        }
+        do {
+            try fm.moveItem(at: url, to: destination)
+            return destination
+        } catch {
+            return nil
+        }
     }
     func pauseJobsConcurrently(_ jobs: [JobInfo]) -> [Bool] {
         guard !jobs.isEmpty else { return [] }
@@ -1059,13 +1175,18 @@ public final class GameEngine {
         var existingGatewayPending = false
         var existingStarted = start
         if fm.fileExists(atPath: env.queueFile.path) {
-            if let q = JobStore.loadQueue(env) {
+            switch JobStore.loadQueueOutcome(env) {
+            case .ok(let q):
                 existingPending = q.pending
                 existingColimaPending = q.colimaPending
                 existingGatewayPending = q.gatewayPending
                 existingStarted = q.started
-            } else {
-                moveToBad(env.queueFile)
+            case .corrupt:
+                guard moveToBad(env.queueFile) != nil else { return false }
+            case .ioError:
+                return false
+            case .missing:
+                break
             }
         }
         let existingIds = Set(existingPending.map { $0.id })
@@ -1075,7 +1196,7 @@ public final class GameEngine {
         for pj in failed where !existingIds.contains(pj.id) {
             let order = nextOrder + offset
             pending.append(QueueJob(id: pj.id, name: pj.name, order: order,
-                                    due: start + Double(base * (order + 1)), attempts: 0))
+                                    due: start + GameEngine.staggerOffset(base: base, index: order), attempts: 0))
             offset += 1
         }
         pending.sort { $0.order < $1.order }

@@ -150,4 +150,30 @@ final class SettingsTests: GameConsoleTestCase {
         XCTAssertNil(JobStore.loadQueue(fixture.env), "no restore queue should be created")
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.env.stateFile.path))
     }
+
+    func testStaggerSecondsEnvironmentIsCappedAndOverflowSafe() throws {
+        let fixture = try makeFixture(colima: false)
+        setTestEnv("GAMECONSOLE_STAGGER_SECONDS", String(Int.max))
+        defer { setTestEnv("GAMECONSOLE_STAGGER_SECONDS", nil) }
+        try fixture.writeJobs([jobFixture("a", "Alpha"), jobFixture("b", "Beta")])
+        let engine = fixture.engine
+        XCTAssertEqual(engine.staggerBase(), GameEngine.maxStaggerSeconds, "huge env value must be capped")
+        XCTAssertEqual(GameEngine.staggerOffset(base: Int.max, index: 1), Double(GameEngine.maxStaggerSeconds) * 2)
+
+        let on = engine.turnOn()
+        XCTAssertTrue(on.ok, on.output)
+        let off = engine.turnOff(now: false)
+        XCTAssertTrue(off.ok, off.output)
+        let queue = try XCTUnwrap(JobStore.loadQueue(fixture.env))
+        XCTAssertEqual(queue.pending.count, 2)
+        XCTAssertEqual(queue.pending[0].due - queue.started, Double(GameEngine.maxStaggerSeconds), accuracy: 0.01)
+        XCTAssertEqual(queue.pending[1].due - queue.started, Double(GameEngine.maxStaggerSeconds) * 2, accuracy: 0.01)
+
+        setTestEnv("GAMECONSOLE_STAGGER_SECONDS", nil)
+        XCTAssertEqual(engine.staggerBase(), 60)
+        var wakeQueue = RestoreQueue(version: 2, started: 0, lastTick: 0, colimaPending: false,
+                                     pending: [QueueJob(id: "a", name: "A", order: 0, due: 1, attempts: 0)])
+        GameEngine.applyWakeRestagger(&wakeQueue, now: 1000, staggerBase: Int.max)
+        XCTAssertEqual(wakeQueue.pending[0].due, 1000 + Double(GameEngine.maxStaggerSeconds))
+    }
 }
