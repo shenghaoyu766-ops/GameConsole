@@ -85,13 +85,18 @@ public final class GameEngine {
                 if JobStore.loadState(env) == nil {
                     return ActionResult(ok: false, output: "error: state file is unreadable: \(env.stateFile.path). Run \"game-mode off\" to clear it.")
                 }
-                if !dryRun { JobStore.deleteFile(env.stateFile) }
+                if !dryRun && !JobStore.deleteFile(env.stateFile) {
+                    return ActionResult(ok: false, output: "error: could not clear stale state file: \(env.stateFile.path); nothing changed.")
+                }
             }
             // Hermes is optional: without cron/jobs.json (or with cron disabled in settings) the
             // console still unloads local models and stops colima. Only a present-but-unreadable
             // jobs file aborts the run.
             let cronFileExists = fm.fileExists(atPath: env.jobsFile.path)
             let hasHermesJobs = settings.pauseCron && cronFileExists
+            let availableHooks = settings.pauseCron
+                ? hookProviders.filter { AgentCatalog.isAvailable($0, env: env) }
+                : []
             let jobs: [JobInfo]
             let protect: ProtectList
             if hasHermesJobs {
@@ -99,12 +104,17 @@ public final class GameEngine {
                     return ActionResult(ok: false, output: "error: could not read \(env.jobsFile.path); nothing changed.")
                 }
                 jobs = loaded
+            } else {
+                jobs = []
+            }
+            // The protect list shields cron jobs AND custom hook providers: validate it whenever
+            // anything can be paused, even without a Hermes jobs.json.
+            if hasHermesJobs || !availableHooks.isEmpty {
                 guard let loadedProtect = JobStore.loadProtectChecked(env) else {
                     return ActionResult(ok: false, output: "error: protect file is unreadable: \(env.protectFile.path); nothing changed.")
                 }
                 protect = loadedProtect
             } else {
-                jobs = []
                 protect = ProtectList()
             }
             let protectedIds = Set(protect.protectedIds)
@@ -155,7 +165,7 @@ public final class GameEngine {
                 }
                 for job in targets { log("plan  pause \(job.name) (\(job.id))") }
                 if settings.pauseCron {
-                    for p in hookProviders where AgentCatalog.isAvailable(p, env: env) {
+                    for p in availableHooks {
                         let id = ProviderHook.jobID(p.id)
                         if !adoptedIds.contains(id) && !protectedIds.contains(id) && !protectedNames.contains(p.name) {
                             log("plan  pause \(p.name) (\(id))")
@@ -205,7 +215,33 @@ public final class GameEngine {
             if !adopted.isEmpty {
                 log("adopted \(adopted.count) pending restore job(s)")
             }
+            let since = nowISO()
+            var current = GameState(on: true, since: since, pausedJobs: dedupePaused(adopted),
+                                    colimaStopped: adoptedColimaPending, freeBefore: before, freeAfter: nil,
+                                    gatewaySuspended: adoptedGatewayPending)
+            // Persist state BEFORE touching any job: an interruption while pausing (Ctrl-C,
+            // crash, power loss) still leaves every adopted obligation recorded and restorable.
+            progress?(.writingState)
+            guard JobStore.saveState(env, current) else {
+                log("error  could not write state file; nothing changed")
+                return finish(false)
+            }
             var pausedOK: [PausedJob] = []
+            func rollbackPaused(_ paused: [PausedJob]) -> ActionResult {
+                log("rollback: resuming the job(s) paused by this failed run")
+                rollbackResume(paused, log: log)
+                if !JobStore.deleteFile(env.stateFile) {
+                    log("warn  could not remove state file after rollback: \(env.stateFile.path)")
+                }
+                rearmWorkerIfQueueExists(log: log)
+                return finish(false)
+            }
+            func persistPaused() -> Bool {
+                current.pausedJobs = dedupePaused(adopted + pausedOK.filter { !adoptedIds.contains($0.id) })
+                if JobStore.saveState(env, current) { return true }
+                log("error  could not record paused jobs in state file; rolling back")
+                return false
+            }
             if !targets.isEmpty {
                 progress?(.pausingJobs)
                 let results = pauseJobsConcurrently(targets)
@@ -220,14 +256,12 @@ public final class GameEngine {
                     }
                 }
                 if anyFailure {
-                    log("rollback: resuming the job(s) paused by this failed run")
-                    rollbackResume(pausedOK, log: log)
-                    rearmWorkerIfQueueExists(log: log)
-                    return finish(false)
+                    return rollbackPaused(pausedOK)
                 }
+                guard persistPaused() else { return rollbackPaused(pausedOK) }
             }
             if settings.pauseCron {
-                for p in hookProviders where AgentCatalog.isAvailable(p, env: env) {
+                for p in availableHooks {
                     let id = ProviderHook.jobID(p.id)
                     if adoptedIds.contains(id) || protectedIds.contains(id) || protectedNames.contains(p.name) {
                         continue
@@ -236,26 +270,19 @@ public final class GameEngine {
                     if ProviderHook.pause(p, env: env) {
                         log("pause \(p.name) (\(id))")
                         pausedOK.append(PausedJob(id: id, name: p.name))
+                        guard persistPaused() else { return rollbackPaused(pausedOK) }
                     } else {
                         log("warn  could not pause \(p.name) (\(id))")
                     }
                 }
             }
             let pausedJobs = dedupePaused(adopted + pausedOK.filter { !adoptedIds.contains($0.id) })
-            let since = nowISO()
-            // Persist state as soon as jobs are paused: a later interruption (colima stop, Ctrl-C,
-            // crash) still leaves every paused job tracked and restorable.
-            progress?(.writingState)
-            let interim = GameState(on: true, since: since, pausedJobs: pausedJobs,
-                                    colimaStopped: false, freeBefore: before, freeAfter: nil,
-                                    gatewaySuspended: adoptedGatewayPending)
-            guard JobStore.saveState(env, interim) else {
-                log("error  could not write state file; rolling back paused jobs")
-                rollbackResume(pausedOK, log: log)
-                rearmWorkerIfQueueExists(log: log)
-                return finish(false)
+            current.pausedJobs = pausedJobs
+            if queueExists && !JobStore.deleteFile(env.queueFile) {
+                // The adopted obligations are already durable in the state; a leftover queue only
+                // means the next worker/turnOn may re-adopt them (idempotent dedupe).
+                log("warn  could not remove the adopted restore queue: \(env.queueFile.path)")
             }
-            if queueExists { JobStore.deleteFile(env.queueFile) }
             if hasHermesJobs {
                 progress?(.startingGuard)
                 let guardPID = ProcessRunner.spawnDetached(selfExecutable, args: ["--guard"], env: env)
@@ -271,28 +298,44 @@ public final class GameEngine {
                 log("skip  model unload disabled in settings")
             }
             var gatewaySuspended = adoptedGatewayPending
+            var partialFailure = false
             if settings.quitAgentApps {
                 let managedGateway = HermesGateway.isManaged(env)
                 if managedGateway && HermesGateway.isLoaded(env) {
-                    gatewaySuspended = true
-                    var marked = interim
+                    var marked = current
                     marked.gatewaySuspended = true
-                    _ = JobStore.saveState(env, marked)
-                    progress?(.suspendingGateway)
-                    switch HermesGateway.suspend(env) {
-                    case .suspended:
-                        log("suspend Hermes gateway (launchd)")
-                    case .notRunning:
-                        log("skip  Hermes gateway not running")
-                    case .notManaged:
-                        log("warn  Hermes gateway is not managed by launchd")
-                    case .failed(let why):
-                        log("warn  could not suspend Hermes gateway: \(why)")
-                        if HermesGateway.isLoaded(env) {
-                            gatewaySuspended = adoptedGatewayPending
-                            marked.gatewaySuspended = adoptedGatewayPending
-                            _ = JobStore.saveState(env, marked)
+                    // Record the suspension BEFORE unloading launchd: never bootout the gateway
+                    // without a durable restore record.
+                    if JobStore.saveState(env, marked) {
+                        current.gatewaySuspended = true
+                        gatewaySuspended = true
+                        progress?(.suspendingGateway)
+                        switch HermesGateway.suspend(env) {
+                        case .suspended:
+                            log("suspend Hermes gateway (launchd)")
+                        case .notRunning:
+                            log("skip  Hermes gateway not running")
+                        case .notManaged:
+                            log("warn  Hermes gateway is not managed by launchd")
+                        case .failed(let why):
+                            log("warn  could not suspend Hermes gateway: \(why)")
+                            if HermesGateway.isLoaded(env) {
+                                gatewaySuspended = adoptedGatewayPending
+                                var rolled = current
+                                rolled.gatewaySuspended = adoptedGatewayPending
+                                if saveStateWithRetry(rolled) {
+                                    current.gatewaySuspended = adoptedGatewayPending
+                                } else {
+                                    // Conservative: leave the persisted flag set so `off` still
+                                    // resumes the gateway instead of leaving it down untracked.
+                                    gatewaySuspended = true
+                                    log("warn  could not roll back state after failed gateway suspend; keeping the gateway flagged suspended")
+                                }
+                            }
                         }
+                    } else {
+                        log("warn  could not record Hermes gateway suspension in state; leaving the gateway running")
+                        partialFailure = true
                     }
                 }
                 // Launcher-managed Hermes processes are handled above; killing them through
@@ -305,10 +348,18 @@ public final class GameEngine {
                 log("skip  local agent quit disabled in settings")
             }
             var colimaStopped = false
+            func markColimaStopped() {
+                colimaStopped = true
+                guard !current.colimaStopped else { return }
+                current.colimaStopped = true
+                if !saveStateWithRetry(current) {
+                    log("warn  could not record the stopped colima in state")
+                }
+            }
             if !settings.stopColima {
                 if adoptedColimaPending {
                     if env.colimaBin != nil, (ProcessRunner.colimaStatus(env) ?? 1) != 0 {
-                        colimaStopped = true
+                        markColimaStopped()
                         log("colima already stopped")
                     } else {
                         log("warn  colima stop disabled; dropping pending colima restore")
@@ -326,19 +377,19 @@ public final class GameEngine {
                 if ProcessRunner.colimaStatus(env) == 0 {
                     progress?(.stoppingColima)
                     if ProcessRunner.colimaStop(env) {
-                        colimaStopped = true
+                        markColimaStopped()
                         log("colima stopped")
                     } else {
                         log("warn  colima stop failed; leaving it running")
                     }
                 } else {
-                    colimaStopped = true
+                    markColimaStopped()
                     log("colima already stopped")
                 }
             } else if ProcessRunner.colimaStatus(env) == 0 {
                 progress?(.stoppingColima)
                 if ProcessRunner.colimaStop(env) {
-                    colimaStopped = true
+                    markColimaStopped()
                     log("colima stopped")
                 } else {
                     log("warn  colima stop failed; leaving it running")
@@ -356,7 +407,7 @@ public final class GameEngine {
             log("state written: \(env.stateFile.path)")
             log("free memory after: \(after.map { "\($0)%" } ?? "unknown")")
             log("ready. launch the game; \"game-mode off\" when you are done.")
-            return finish(true)
+            return finish(!partialFailure)
         }
     }
     // MARK: - Turn off
@@ -388,7 +439,11 @@ public final class GameEngine {
             let loaded = JobStore.loadState(env)
             guard let state = loaded, state.on else {
                 let unreadable = (loaded == nil)
-                JobStore.deleteFile(env.stateFile)
+                guard JobStore.deleteFile(env.stateFile) else {
+                    let message = "error: could not remove state file: \(env.stateFile.path); try again."
+                    appendAction([message])
+                    return ActionResult(ok: false, output: message)
+                }
                 if unreadable {
                     appendAction(["warn  unreadable state file removed; check `hermes cron list`"])
                 }
@@ -443,27 +498,24 @@ public final class GameEngine {
             }
             candidates.sort { (orderIndex[$0.id] ?? Int.max) < (orderIndex[$1.id] ?? Int.max) }
             candidates = dedupePaused(candidates)
+            // Confirm the restore worker is gone BEFORE any side effect (colima start, gateway
+            // resume, state removal): aborting here must leave the system untouched.
+            guard stopWorker(waitUpTo: 1.5) else {
+                log("warn  restore worker did not stop; state and queue left untouched")
+                return finish(false)
+            }
             var colimaPending = false
             if state.colimaStopped {
-                if let colimaBin = env.colimaBin {
+                if env.colimaBin != nil {
                     if immediate {
                         progress?(.startingColima)
-                        if ProcessRunner.spawnDetached(colimaBin, args: ["start"], env: env) > 0 {
-                            log("colima starting in background (VM boot takes ~1 min)")
-                        } else {
-                            colimaPending = true
-                            log("warn  could not start colima now; queued for retry")
-                        }
+                        if !startColimaAndVerify(log: log) { colimaPending = true }
                     } else {
                         colimaPending = true
                     }
                 } else {
                     log("warn  colima missing; was it uninstalled?")
                 }
-            }
-            guard stopWorker(waitUpTo: 1.5) else {
-                log("warn  restore worker did not stop; state and queue left untouched")
-                return finish(false)
             }
             var gatewayPending = false
             if state.gatewaySuspended {
@@ -498,7 +550,10 @@ public final class GameEngine {
                                              colimaPending: colimaPending, pending: pending,
                                              gatewayPending: gatewayPending)
                     if JobStore.saveQueue(env, queue) {
-                        JobStore.deleteFile(env.stateFile)
+                        guard JobStore.deleteFile(env.stateFile) else {
+                            log("error  restore queue saved but the state file could not be removed: \(env.stateFile.path); try again")
+                            return finish(false)
+                        }
                         let workerPID = ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env)
                         log("warn  \(failed.count) job(s) could not resume now; queued for retry")
                         if workerPID <= 0 {
@@ -517,7 +572,10 @@ public final class GameEngine {
                                              colimaPending: colimaPending, pending: [],
                                              gatewayPending: gatewayPending)
                     if JobStore.saveQueue(env, queue) {
-                        JobStore.deleteFile(env.stateFile)
+                        guard JobStore.deleteFile(env.stateFile) else {
+                            log("error  restore queue saved but the state file could not be removed: \(env.stateFile.path); try again")
+                            return finish(false)
+                        }
                         let workerPID = ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env)
                         let pendingItems = [colimaPending ? "colima" : nil, gatewayPending ? "Hermes gateway" : nil]
                             .compactMap { $0 }.joined(separator: " + ")
@@ -532,15 +590,25 @@ public final class GameEngine {
                     log("error  could not write the retry queue; state kept — try again")
                     return finish(false)
                 }
-                JobStore.deleteFile(env.queueFile)
-                JobStore.deleteFile(env.stateFile)
+                guard JobStore.deleteFile(env.stateFile) else {
+                    log("error  could not remove state file: \(env.stateFile.path); try again")
+                    return finish(false)
+                }
+                if !JobStore.deleteFile(env.queueFile) {
+                    log("warn  could not remove stale restore queue: \(env.queueFile.path)")
+                }
                 log("state cleared")
                 log("free memory now: \(freeMemoryString())")
                 return finish(true)
             }
             if candidates.isEmpty && !colimaPending && !gatewayPending {
-                JobStore.deleteFile(env.queueFile)
-                JobStore.deleteFile(env.stateFile)
+                guard JobStore.deleteFile(env.stateFile) else {
+                    log("error  could not remove state file: \(env.stateFile.path); try again")
+                    return finish(false)
+                }
+                if !JobStore.deleteFile(env.queueFile) {
+                    log("warn  could not remove stale restore queue: \(env.queueFile.path)")
+                }
                 log("no paused jobs left to restore")
                 log("state cleared")
                 log("free memory now: \(freeMemoryString())")
@@ -563,7 +631,10 @@ public final class GameEngine {
             let gatewaySuffix = state.gatewaySuspended ? ", gateway \(gatewayPending ? "queued" : "up")" : ""
             log("restore queue: \(pending.count) job(s), colima \(colimaPending ? "queued" : "already up")\(gatewaySuffix)")
             // Delete the state before arming the worker: the worker drops the queue if it sees state.
-            JobStore.deleteFile(env.stateFile)
+            guard JobStore.deleteFile(env.stateFile) else {
+                log("error  restore queue saved but the state file could not be removed: \(env.stateFile.path); worker not started — try again")
+                return finish(false)
+            }
             let workerPID = ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env)
             if workerPID > 0 {
                 log("background worker armed (survives sleep; re-staggers after a wake-up)")
@@ -669,14 +740,9 @@ public final class GameEngine {
         }
         var colimaStillPending = false
         if queue.colimaPending {
-            if let colimaBin = env.colimaBin {
+            if env.colimaBin != nil {
                 progress?(.startingColima)
-                if ProcessRunner.spawnDetached(colimaBin, args: ["start"], env: env) > 0 {
-                    log("colima starting in background (VM boot takes ~1 min)")
-                } else {
-                    log("warn  could not start colima in background")
-                    colimaStillPending = true
-                }
+                if !startColimaAndVerify(log: log) { colimaStillPending = true }
             } else {
                 log("warn  colima not installed; dropping colima from queue")
             }
@@ -707,7 +773,10 @@ public final class GameEngine {
             log("error  could not write retry queue; existing queue kept")
             return ActionResult(ok: false, output: lines.joined(separator: "\n"))
         }
-        JobStore.deleteFile(env.queueFile)
+        guard JobStore.deleteFile(env.queueFile) else {
+            log("error  could not remove restore queue: \(env.queueFile.path); try again")
+            return finish(false)
+        }
         log("restore queue cleared (\(resumed) resumed)")
         return finish(true)
     }
@@ -918,21 +987,52 @@ public final class GameEngine {
             log("warn  \(remaining.count) local model process(es) still alive")
         }
     }
-    func workerLockIsFree() -> Bool {
-        guard let lock = FileLock(path: env.workerLockFile) else { return true }
-        if lock.lockNonBlocking() {
-            lock.release()
-            return true
+    /// Persist the state with a short retry loop for rollback paths where losing the write would
+    /// leave the state claiming a restore obligation that is no longer real (or vice versa).
+    func saveStateWithRetry(_ state: GameState, attempts: Int = 3) -> Bool {
+        for attempt in 0..<max(1, attempts) {
+            if JobStore.saveState(env, state) { return true }
+            if attempt + 1 < attempts { Thread.sleep(forTimeInterval: 0.05) }
         }
         return false
+    }
+    /// Seconds to wait for a detached `colima start` to actually bring the VM up before falling
+    /// back to the retry queue instead of trusting the spawn alone.
+    static let colimaStartVerifyTimeout: TimeInterval = 1.0
+    /// Spawns `colima start` detached and verifies the VM is really running (colima status exits
+    /// 0) before clearing the restore responsibility. Returns true only when colima is confirmed up.
+    func startColimaAndVerify(log: (String) -> Void) -> Bool {
+        guard let colimaBin = env.colimaBin else { return false }
+        guard ProcessRunner.spawnDetached(colimaBin, args: ["start"], env: env) > 0 else {
+            log("warn  could not start colima now; queued for retry")
+            return false
+        }
+        log("colima starting in background (VM boot takes ~1 min)")
+        let deadline = Date().addingTimeInterval(Self.colimaStartVerifyTimeout)
+        while true {
+            if ProcessRunner.colimaStatus(env) == 0 { return true }
+            if Date() >= deadline { break }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        log("warn  colima did not come up yet; queued for retry")
+        return false
+    }
+    /// Three-state worker lock probe: `.error` (unreadable lock file) must never be treated as free.
+    func workerLockState() -> FileLock.State {
+        FileLock.probeState(path: env.workerLockFile)
+    }
+    func workerLockIsFree() -> Bool {
+        workerLockState() == .free
     }
     func readPID(_ url: URL) -> Int32? {
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         return Int32(text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
     /// Liveness check that never takes the worker's lock (which could make it exit on startup).
+    /// A lock file that cannot be probed is treated as busy (safe side).
     func workerRunning() -> Bool {
-        validRolePID(env.workerLockFile, role: "--restore-worker") != nil
+        if workerLockState() == .error { return true }
+        return validRolePID(env.workerLockFile, role: "--restore-worker") != nil
     }
     func guardRunning() -> Bool {
         validRolePID(env.guardLockFile, role: "--guard") != nil
@@ -952,40 +1052,81 @@ public final class GameEngine {
               ProcessTable.arguments(of: pid).contains(role) else { return nil }
         return pid
     }
+    /// True when the pid still is the exact process captured in `identity` (same executable,
+    /// start time) and its argv still carries `role` — required before escalating to SIGKILL.
+    func isSameRoleProcess(_ identity: ProcessTable.ProcIdentity, role: String) -> Bool {
+        guard ProcessTable.matches(identity) else { return false }
+        return ProcessTable.arguments(of: identity.pid).contains(role)
+    }
     /// Kill a running restore worker (its whole process group, so orphaned hermes/colima children
     /// die too) and wait for its lock. Retries briefly if the worker holds the lock before its
     /// PID has been written, and never signals a process that is not our worker.
     @discardableResult
     func stopWorker(waitUpTo: TimeInterval = 1.5) -> Bool {
-        if workerLockIsFree() { return true }
+        let initial = workerLockState()
+        if initial == .error { return false }
+        if initial == .free { return true }
         let pidDeadline = Date().addingTimeInterval(min(0.4, waitUpTo))
-        var pid: Int32?
+        var target: (pid: Int32, identity: ProcessTable.ProcIdentity)?
         while Date() < pidDeadline {
-            if workerLockIsFree() { return true }
-            if let p = validRolePID(env.workerLockFile, role: "--restore-worker") { pid = p; break }
+            let state = workerLockState()
+            if state == .free { return true }
+            if state == .error { return false }
+            if let p = validRolePID(env.workerLockFile, role: "--restore-worker"),
+               let id = ProcessTable.identity(of: p) {
+                target = (p, id)
+                break
+            }
             Thread.sleep(forTimeInterval: 0.02)
         }
-        guard let target = pid ?? validRolePID(env.workerLockFile, role: "--restore-worker") else { return workerLockIsFree() }
-        kill(-target, SIGTERM)
-        kill(target, SIGTERM)
+        if target == nil,
+           let p = validRolePID(env.workerLockFile, role: "--restore-worker"),
+           let id = ProcessTable.identity(of: p) {
+            target = (p, id)
+        }
+        guard let target else {
+            // No verifiable worker pid yet: only report success when the lock really is free.
+            return workerLockState() == .free
+        }
+        kill(-target.pid, SIGTERM)
+        kill(target.pid, SIGTERM)
         let deadline = Date().addingTimeInterval(waitUpTo)
         while Date() < deadline {
-            if workerLockIsFree() { return true }
+            let state = workerLockState()
+            if state == .free { return true }
+            if state == .error { return false }
             Thread.sleep(forTimeInterval: 0.05)
         }
-        if let live = validRolePID(env.workerLockFile, role: "--restore-worker") {
+        let afterWait = workerLockState()
+        if afterWait == .free { return true }
+        if afterWait == .error { return false }
+        // Escalate only when the pid is still the exact worker process we signalled: a reused
+        // pid (old worker exited, unrelated process took its pid) must never be killed.
+        if isSameRoleProcess(target.identity, role: "--restore-worker") {
+            kill(-target.pid, SIGKILL)
+            kill(target.pid, SIGKILL)
+            let hardDeadline = Date().addingTimeInterval(0.5)
+            while Date() < hardDeadline {
+                let state = workerLockState()
+                if state == .free { return true }
+                if state == .error { return false }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        } else if let live = validRolePID(env.workerLockFile, role: "--restore-worker"),
+                  let liveID = ProcessTable.identity(of: live),
+                  isSameRoleProcess(liveID, role: "--restore-worker") {
+            // A fresh worker took the lock while the old one exited: signal it once (identity was
+            // verified just now), never escalate against a process we did not capture.
             kill(-live, SIGTERM)
-            kill(-live, SIGKILL)
-            kill(live, SIGKILL)
-        } else {
-            kill(-target, SIGKILL)
-            kill(target, SIGKILL)
+            kill(live, SIGTERM)
+            let retryDeadline = Date().addingTimeInterval(min(waitUpTo, 0.5))
+            while Date() < retryDeadline {
+                let state = workerLockState()
+                if state == .free { return true }
+                if state == .error { return false }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
         }
-        let hardDeadline = Date().addingTimeInterval(0.5)
-        while Date() < hardDeadline {
-            if workerLockIsFree() { return true }
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        return workerLockIsFree()
+        return workerLockState() == .free
     }
 }
