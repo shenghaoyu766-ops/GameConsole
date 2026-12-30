@@ -153,6 +153,73 @@ final class RegressionTests: GameConsoleTestCase {
         XCTAssertTrue(fixture.queueLogText.contains("permanently failed"), fixture.queueLogText)
     }
 
+    // MARK: P3: permanent failure notice carries the job id and a working manual command
+
+    func testPermanentFailureNoticeCarriesJobIDAndWorkingManualCommand() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([
+            jobFixture("a", "Alpha", enabled: false, state: "paused", pausedAt: "2026-12-18T20:00:00+08:00"),
+        ])
+        setTestEnv("HOSTILE_FAIL_ID", "a")
+        defer { setTestEnv("HOSTILE_FAIL_ID", nil) }
+
+        let received = XCTestExpectation(description: "permanent failure notification")
+        let locked = LockedArray<[String: String]>(repeating: [:], count: 1)
+        let observer = DistributedNotificationCenter.default().addObserver(
+            forName: .gameConsoleRestoreFailed, object: nil, queue: nil
+        ) { note in
+            if let info = note.userInfo as? [String: String] {
+                locked.set(0, info)
+                received.fulfill()
+            }
+        }
+        defer { DistributedNotificationCenter.default().removeObserver(observer) }
+
+        let engine = fixture.engine
+        let jobs = JobStore.loadJobs(fixture.env)
+        let now = 1_000_000.0
+        var job = QueueJob(id: "a", name: "Alpha", order: 0, due: now, attempts: 0)
+        for _ in 0..<6 {
+            job = try XCTUnwrap(engine.workerHandleDueJob(job, jobs: jobs, now: now))
+        }
+        for _ in 0..<5 {
+            job = try XCTUnwrap(engine.workerHandleDueJob(job, jobs: jobs, now: now))
+        }
+        XCTAssertNil(engine.workerHandleDueJob(job, jobs: jobs, now: now),
+                     "the 12th failure removes the job from the queue")
+        wait(for: [received], timeout: 5)
+
+        let info = locked.values[0]
+        XCTAssertEqual(info["id"], "a")
+        XCTAssertEqual(info["name"], "Alpha")
+        XCTAssertEqual(info["manual"], "hermes cron resume a")
+        let notice = ScheduledTaskRestoreFailure(userInfo: info)
+        for language in [UserCopy.Language.zh, .en] {
+            let body = UserCopy.restoreFailureBody(name: notice.name, id: notice.id,
+                                                   manual: notice.manual, language: language)
+            XCTAssertTrue(body.contains("Alpha"), body)
+            XCTAssertTrue(body.contains("a"), body)
+            XCTAssertTrue(body.contains("hermes cron resume a"), body)
+            XCTAssertFalse(body.contains("off --now"),
+                           "off --now cannot restore a job already removed from the queue: \(body)")
+        }
+        XCTAssertTrue(UserCopy.manualResumeHint(jobID: "provider:demo").contains("provider:demo"))
+        XCTAssertTrue(fixture.queueLogText.contains("resume Alpha (a) permanently failed"), fixture.queueLogText)
+        XCTAssertTrue(fixture.queueLogText.contains("hermes cron resume a"), fixture.queueLogText)
+
+        // The old hint (`off --now`) is a no-op once the job left the queue...
+        let stale = engine.resumeQueueNow()
+        XCTAssertTrue(stale.ok, stale.output)
+        XCTAssertTrue(stale.output.contains("no restore queue"), stale.output)
+        XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, false, "off --now cannot bring the job back")
+
+        // ...while the suggested manual entry really resumes the job.
+        setTestEnv("HOSTILE_FAIL_ID", nil)
+        let manual = ProcessRunner.runAndWait(fixture.hermesPath, args: ["cron", "resume", "a"], env: fixture.env)
+        XCTAssertEqual(manual.status, 0, manual.output)
+        XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, true)
+    }
+
     func testCorruptQueueDecodeIsStrict() {
         XCTAssertNil(JobStore.decodeQueue(Data("{\"pending\":[{\"name\":\"A\"}]}".utf8)))
         XCTAssertNil(JobStore.decodeQueue(Data("{\"pending\":[\"x\"]}".utf8)))

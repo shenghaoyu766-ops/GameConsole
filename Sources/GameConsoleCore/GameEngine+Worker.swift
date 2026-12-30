@@ -50,7 +50,7 @@ extension GameEngine {
                 return nil
             }
             return workerResumeFailed(job, name: job.name, now: now,
-                                      manual: "custom provider hook in game-mode-agents.json")
+                                      manual: UserCopy.manualResumeHint(jobID: job.id))
         }
         guard let current = jobs.first(where: { $0.id == job.id }) else {
             JobStore.queueLog(env, "skip  \(job.name) (no longer exists)")
@@ -65,17 +65,20 @@ extension GameEngine {
             return nil
         }
         return workerResumeFailed(job, name: current.name, now: now,
-                                  manual: "hermes cron resume \(job.id)")
+                                  manual: UserCopy.manualResumeHint(jobID: job.id))
     }
     func workerResumeFailed(_ job: QueueJob, name: String, now: Double, manual: String) -> QueueJob? {
         var updated = job
         updated.attempts += 1
         if updated.attempts >= Self.maxResumeAttempts {
             if updated.parks >= 1 {
-                JobStore.queueLog(env, "resume \(name) permanently failed; removed from queue (resume it manually: \(manual))")
+                JobStore.queueLog(env, "resume \(name) (\(job.id)) permanently failed; removed from queue (resume it manually: \(manual))")
+                // The job is no longer in the restore queue, so `off --now` cannot bring it back:
+                // the notice carries the job id and the working manual recovery entry instead.
+                let notice = ScheduledTaskRestoreFailure(id: job.id, name: name, manual: manual)
                 DistributedNotificationCenter.default().postNotificationName(
                     .gameConsoleRestoreFailed, object: nil,
-                    userInfo: ["id": job.id, "name": name],
+                    userInfo: notice.userInfo,
                     deliverImmediately: true
                 )
                 return nil

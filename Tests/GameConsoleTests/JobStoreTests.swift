@@ -322,4 +322,52 @@ final class JobStoreTests: GameConsoleTestCase {
         XCTAssertFalse(failed.output.contains("moved to"), failed.output)
         XCTAssertEqual(fixture.readText(fixture.env.queueFile), "bad-q3")
     }
+
+    // MARK: P3: queue log appends complete short writes and retries EINTR
+
+    func testQueueLogAppendCompletesShortWritesAndRetriesEINTR() throws {
+        let fixture = try makeFixture(colima: false)
+        defer {
+            JobStore.testLogWrite = nil
+            JobStore.testLogWriteFailure = nil
+        }
+        let firstLine = "resume Alpha ok ✅"
+        var calls = 0
+        JobStore.testLogWrite = { fd, pointer, count in
+            calls += 1
+            return write(fd, pointer, min(3, count))
+        }
+        XCTAssertTrue(JobStore.appendLine(fixture.env.queueLog, firstLine))
+        XCTAssertGreaterThan(calls, 1, "a short write must be completed across multiple writes")
+        XCTAssertEqual(fixture.readText(fixture.env.queueLog), firstLine + "\n")
+
+        // EINTR after a partial write is retried; the line is neither truncated nor duplicated.
+        let secondLine = "second line after EINTR"
+        var attempts = 0
+        JobStore.testLogWrite = { fd, pointer, count in
+            attempts += 1
+            if attempts == 1 { return write(fd, pointer, min(4, count)) }
+            if attempts == 2 {
+                errno = EINTR
+                return -1
+            }
+            return write(fd, pointer, count)
+        }
+        XCTAssertTrue(JobStore.appendLine(fixture.env.queueLog, secondLine))
+        XCTAssertGreaterThan(attempts, 2)
+        XCTAssertEqual(fixture.readText(fixture.env.queueLog), firstLine + "\n" + secondLine + "\n")
+
+        // A permanent failure is recorded instead of being silently ignored.
+        var recorded: (url: URL, error: Int32)?
+        JobStore.testLogWriteFailure = { url, error in recorded = (url, error) }
+        JobStore.testLogWrite = { _, _, _ in
+            errno = ENOSPC
+            return -1
+        }
+        XCTAssertFalse(JobStore.appendLine(fixture.env.queueLog, "dropped"))
+        XCTAssertEqual(recorded?.url.path, fixture.env.queueLog.path)
+        XCTAssertEqual(recorded?.error, ENOSPC)
+        XCTAssertEqual(fixture.readText(fixture.env.queueLog), firstLine + "\n" + secondLine + "\n",
+                       "a failed append must not alter the existing log")
+    }
 }

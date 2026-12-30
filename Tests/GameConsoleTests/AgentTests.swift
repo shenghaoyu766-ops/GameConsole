@@ -373,8 +373,9 @@ final class AgentTests: GameConsoleTestCase {
             job = try XCTUnwrap(engine.workerHandleDueJob(job, jobs: [], now: now))
         }
         XCTAssertNil(engine.workerHandleDueJob(job, jobs: [], now: now))
-        XCTAssertTrue(fixture.queueLogText.contains("custom provider hook in game-mode-agents.json"),
-                      fixture.queueLogText)
+        XCTAssertTrue(fixture.queueLogText.contains("permanently failed"), fixture.queueLogText)
+        XCTAssertTrue(fixture.queueLogText.contains("resume hook for provider:ghost in game-mode-agents.json"),
+                      "the permanent-failure hint must name the provider id: \(fixture.queueLogText)")
     }
 
     // MARK: Optional graceful agent quit

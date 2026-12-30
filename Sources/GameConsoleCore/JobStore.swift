@@ -416,16 +416,39 @@ enum JobStore {
         )
     }
     // MARK: Logs
-    static func appendLine(_ url: URL, _ line: String) {
+    /// Test-only injection for log writes (same contract as `FileLock.testWrite`).
+    static var testLogWrite: ((Int32, UnsafeRawPointer, Int) -> Int)?
+    /// Test-only hook notified when a log append fails.
+    static var testLogWriteFailure: ((URL, Int32) -> Void)?
+    /// Appends one complete line. Reuses `FileLock.writeAll`, so partial writes are completed and
+    /// EINTR is retried; a failed append is recorded on stderr (the log itself may be the broken
+    /// destination) instead of being silently dropped.
+    @discardableResult
+    static func appendLine(_ url: URL, _ line: String) -> Bool {
         ensureDirectory(url.deletingLastPathComponent())
         rotateLogIfNeeded(url)
         let fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
-        guard fd >= 0 else { return }
-        defer { close(fd) }
-        let data = Data((line + "\n").utf8)
-        data.withUnsafeBytes { raw in
-            _ = write(fd, raw.baseAddress, raw.count)
+        guard fd >= 0 else {
+            recordLogFailure(url, error: errno)
+            return false
         }
+        defer { close(fd) }
+        let bytes = Array((line + "\n").utf8)
+        let ok = FileLock.writeAll(bytes) { pointer, count in
+            if let injected = testLogWrite { return injected(fd, pointer, count) }
+            return write(fd, pointer, count)
+        }
+        if !ok {
+            recordLogFailure(url, error: errno)
+            return false
+        }
+        return true
+    }
+    private static func recordLogFailure(_ url: URL, error: Int32) {
+        testLogWriteFailure?(url, error)
+        let detail = error != 0 ? String(cString: strerror(error)) : "short write"
+        let message = "GameConsole: could not append log \(url.path): \(detail)\n"
+        FileHandle.standardError.write(Data(message.utf8))
     }
     /// Keep logs bounded: rotate to `.1` once a log passes 2 MB.
     private static func rotateLogIfNeeded(_ url: URL) {
