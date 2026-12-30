@@ -9,6 +9,13 @@ func ensureDirectory(_ url: URL) {
 /// Exclusive advisory lock over flock(2). All users are separate processes, so the lock is
 /// also released automatically if the holder dies.
 final class FileLock {
+    /// Result of probing a lock file: `.error` means the file exists but cannot be opened
+    /// (permissions, directory, ...). Callers must treat `.error` as unsafe, never as free.
+    enum State {
+        case free
+        case busy
+        case error
+    }
     private var fd: Int32
     private let path: URL
     init?(path: URL) {
@@ -67,6 +74,24 @@ final class FileLock {
         _ = flock(fd, LOCK_UN)
         _ = close(fd)
         fd = -1
+    }
+    /// Non-creating probe of a lock file: `.free` when absent or not currently held, `.busy`
+    /// when another process holds the flock, `.error` when the path exists but is not a readable
+    /// regular file (or flock fails for another reason). Never creates the file.
+    static func probeState(path: URL) -> State {
+        let fd = open(path.path, O_RDWR | O_CLOEXEC)
+        if fd < 0 {
+            return errno == ENOENT ? .free : .error
+        }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return .error }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            _ = flock(fd, LOCK_UN)
+            return .free
+        }
+        let err = errno
+        return (err == EWOULDBLOCK || err == EAGAIN) ? .busy : .error
     }
 }
 

@@ -175,8 +175,15 @@ enum JobStore {
         guard let data = try? Data(contentsOf: env.stateFile) else { return nil }
         return decodeState(data)
     }
+    /// Test-only fault injection: when the closure returns true the write is reported as failed.
+    /// Never set in production code.
+    static var testFailSaveState: ((GameState) -> Bool)?
+    /// Test-only fault injection: when the closure returns true the delete is reported as failed.
+    static var testFailDeleteFile: ((URL) -> Bool)?
+
     @discardableResult
     static func saveState(_ env: HermesEnv, _ state: GameState) -> Bool {
+        if let fail = testFailSaveState, fail(state) { return false }
         guard let data = encodeState(state) else { return false }
         return writeAtomic(env, data, to: env.stateFile)
     }
@@ -247,10 +254,21 @@ enum JobStore {
         guard let data = encodeQueue(queue) else { return false }
         return writeAtomic(env, data, to: env.queueFile)
     }
-    static func deleteFile(_ url: URL) {
-        let existed = FileManager.default.fileExists(atPath: url.path)
-        try? FileManager.default.removeItem(at: url)
-        if existed { notifyModeChangedIfNeeded(url) }
+    /// Removes `url`. Returns true when the file is gone afterwards (already absent or removed),
+    /// false when it still exists because the removal failed (callers must not claim success).
+    @discardableResult
+    static func deleteFile(_ url: URL) -> Bool {
+        if let fail = testFailDeleteFile, fail(url) { return false }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return true }
+        do {
+            try fm.removeItem(at: url)
+        } catch {
+            if (error as NSError).code == NSFileNoSuchFileError { return true }
+            return false
+        }
+        notifyModeChangedIfNeeded(url)
+        return true
     }
     /// Game-mode state changes are announced cross-process so the menu-bar icon can update
     /// without an idle polling timer.
