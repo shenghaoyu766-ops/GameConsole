@@ -97,13 +97,116 @@ final class WorkerGuardTests: GameConsoleTestCase {
         XCTAssertEqual(rc, 0)
 
         // The queue was already overdue, but the sleep gap re-staggers it to now+1s / now+2s.
-        XCTAssertGreaterThan(elapsed, 0.8, "jobs must not be resumed immediately after a wake gap")
+        // Jobs must still be waiting on their new due times (the second job is due ~2 s after the
+        // wake), not resume immediately from the stale overdue rows.
+        XCTAssertGreaterThan(elapsed, 1.5, "jobs must not be resumed immediately after a wake gap")
+        XCTAssertLessThan(elapsed, 10, "re-staggered queue should drain shortly after the last due time")
         let log = fixture.queueLogText
         XCTAssertTrue(log.contains("wake detected (gap"), log)
         XCTAssertTrue(log.contains("re-staggered 2 job(s)"), log)
         XCTAssertTrue(log.contains("resume Alpha ok"), log)
         XCTAssertTrue(log.contains("resume Beta ok"), log)
         XCTAssertTrue(log.contains("queue complete"), log)
+        XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, true)
+        XCTAssertEqual(fixture.job("b")?["enabled"] as? Bool, true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.env.queueFile.path))
+    }
+
+    /// The worker tick must commit the restaggered due/attempts it computed in memory: the merge
+    /// only applies `updated` entries to rows that exist in the snapshot, so recording the
+    /// restaggered jobs in the tick delta is what keeps the new due on disk.
+    func testRestaggeredJobsInDeltaSurviveCommitMerge() throws {
+        let fixture = try makeFixture(colima: false)
+        let now = 1_000_000.0
+        let stale = RestoreQueue(
+            version: 2, started: now - 300, lastTick: now - 200, colimaPending: false,
+            pending: [
+                QueueJob(id: "a", name: "Alpha", order: 0, due: now - 150, attempts: 3),
+                QueueJob(id: "b", name: "Beta", order: 1, due: now - 140, attempts: 2),
+            ]
+        )
+        fixture.writeQueue(stale)
+
+        var restaggered = stale
+        GameEngine.applyWakeRestagger(&restaggered, now: now, staggerBase: 1)
+        var updated: [String: QueueJob] = [:]
+        for job in restaggered.pending { updated[job.id] = job }
+        let snapshot = RestoreQueue(
+            version: 2, started: stale.started, lastTick: stale.lastTick, colimaPending: false,
+            pending: stale.pending.map { QueueJob(id: $0.id, name: "", order: 0, due: 0, attempts: 0) }
+        )
+        let outcome = fixture.engine.commitWorkerTick(
+            snapshot: snapshot, removed: [], updated: updated,
+            clearedColima: false, clearedGateway: false
+        )
+        guard case .saved(let merged) = outcome else {
+            XCTFail("restaggered delta should save, got \(outcome)")
+            return
+        }
+        XCTAssertEqual(merged.pending.map { $0.due }, [now + 1, now + 2])
+        XCTAssertEqual(merged.pending.map { $0.attempts }, [0, 0])
+        let disk = try XCTUnwrap(JobStore.loadQueue(fixture.env))
+        XCTAssertEqual(disk.pending.map { $0.due }, [now + 1, now + 2],
+                       "the committed queue must keep the restaggered due, not the stale overdue row")
+        XCTAssertEqual(disk.pending.map { $0.attempts }, [0, 0],
+                       "the restaggered attempts reset must be persisted too")
+    }
+
+    /// End-to-end proof through the real worker: the tick after a wake gap persists the
+    /// restaggered queue (new due, attempts reset) before the first resume is allowed to run.
+    func testWorkerPersistsRestaggeredQueueBeforeResuming() throws {
+        setTestEnv("GAMECONSOLE_STAGGER_SECONDS", "2")
+        defer { setTestEnv("GAMECONSOLE_STAGGER_SECONDS", nil) }
+
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([
+            jobFixture("a", "Alpha", enabled: false, state: "paused", pausedAt: "2026-12-18T20:00:00+08:00"),
+            jobFixture("b", "Beta", enabled: false, state: "paused", pausedAt: "2026-12-18T20:00:00+08:00"),
+        ])
+        let now = Date().timeIntervalSince1970
+        fixture.writeQueue(RestoreQueue(
+            version: 2, started: now - 300, lastTick: now - 200, colimaPending: false,
+            pending: [
+                QueueJob(id: "a", name: "Alpha", order: 0, due: now - 150, attempts: 3),
+                QueueJob(id: "b", name: "Beta", order: 1, due: now - 140, attempts: 2),
+            ]
+        ))
+        let engine = fixture.engine
+        let rcBox = LockedArray<Int32>(repeating: -99, count: 1)
+        let finished = LockedArray<Bool>(repeating: false, count: 1)
+        let thread = Thread {
+            rcBox.set(0, engine.runRestoreWorker())
+            finished.set(0, true)
+        }
+        thread.start()
+
+        var observed: RestoreQueue?
+        let observeDeadline = Date().addingTimeInterval(15)
+        while Date() < observeDeadline {
+            if let disk = JobStore.loadQueue(fixture.env),
+               disk.pending.count == 2,
+               disk.pending.allSatisfy({ $0.attempts == 0 }) {
+                observed = disk
+                break
+            }
+            if finished.values[0] { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let queue = try XCTUnwrap(observed,
+                                  "worker must persist the restaggered due/attempts before resuming")
+
+        XCTAssertEqual(queue.pending.map { $0.id }, ["a", "b"])
+        XCTAssertGreaterThan(queue.pending[0].due, now + 1.0,
+                             "first due must be pushed to wake+2s, not the stale overdue value")
+        XCTAssertEqual(queue.pending[1].due - queue.pending[0].due, 2.0, accuracy: 0.01,
+                       "stagger step of 2 s must be preserved between the two jobs")
+
+        let finishDeadline = Date().addingTimeInterval(20)
+        while Date() < finishDeadline && !finished.values[0] {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertTrue(finished.values[0], "worker must finish the re-staggered queue")
+        XCTAssertEqual(rcBox.values[0], 0)
         XCTAssertEqual(fixture.job("a")?["enabled"] as? Bool, true)
         XCTAssertEqual(fixture.job("b")?["enabled"] as? Bool, true)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.env.queueFile.path))

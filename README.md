@@ -471,7 +471,7 @@ one-off SwiftUI teardown burst; idle steady state is the number above.
 
 ```bash
 cd GameConsole
-swift test                          # 218 XCTest cases (incl. stress + perf budgets)
+swift test                          # 220 XCTest cases (incl. stress + perf budgets)
 python3 scripts/sandbox_e2e.py      # 14 isolated CLI scenarios (temp HERMES_HOME + fake tools)
 python3 scripts/stress_e2e.py       # 5 extra hostile-env CLI scenarios (unicode/space/read-only/...)
 ./build.sh                          # release build + app bundle + ad-hoc codesign
@@ -692,9 +692,10 @@ Three adversarial-review follow-up batches (49 review items) plus a version swee
   (restore covers tasks, colima and the gateway); permanent restore-failure notices carry the job
   id and the working manual entry (`hermes cron resume <id>` or the hook entry) instead of the
   ineffective `off --now`; the restore log completes short writes and retries EINTR, recording
-  failures.
-- Verified: 218 unit tests (95 new since 1.4.2), 14/14 sandbox e2e, 5/5 stress e2e, release build
-  0 warnings. Production Swift 8,038 lines.
+  failures; the worker's wake-gap re-stagger is recorded in the tick delta so the merged queue
+  keeps the new due/attempts (jobs are not resumed immediately after a sleep gap).
+- Verified: 220 unit tests (97 new since 1.4.2), 14/14 sandbox e2e, 5/5 stress e2e, release build
+  0 warnings. Production Swift 8,043 lines.
 
 ### 1.4.2 — 2026-12-25
 

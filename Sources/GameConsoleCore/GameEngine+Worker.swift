@@ -417,6 +417,11 @@ extension GameEngine {
             if gap > Self.sleepGapThreshold {
                 let count = queue.pending.count
                 Self.applyWakeRestagger(&queue, now: loopNow, staggerBase: staggerBase())
+                // Record every restaggered job in this tick's delta. commitWorkerTick re-applies
+                // only `updated` entries onto the on-disk rows, so without this the merge keeps
+                // the stale overdue due/attempts and the next tick resumes jobs immediately.
+                for job in queue.pending { pendingUpdated[job.id] = job }
+                if count > 0 { pendingDeltaActive = true }
                 JobStore.queueLog(env, "wake detected (gap \(Int(gap))s); re-staggered \(count) job(s)")
             }
             if queue.gatewayPending {
