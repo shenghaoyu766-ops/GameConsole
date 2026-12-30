@@ -56,94 +56,119 @@ extension GameEngine {
     func guardSyncOnce() -> Bool {
         ensureStateDir()
         let fm = FileManager.default
-        if !fm.fileExists(atPath: env.stateFile.path) {
-            return rollbackPendingAndExit(lockHeld: false)
-        }
-        guard JobStore.loadState(env) != nil else {
-            appendAction(["guard: state file unreadable; waiting"])
-            return false
-        }
-        // Take the op lock BEFORE pausing: an in-progress `off --now` holds this lock while it
-        // resumes jobs, so the guard can never race it into re-pausing jobs it just resumed.
+        // Take the op lock BEFORE inspecting state: `on`/`off` hold this lock while they rewrite
+        // the state and pause/resume jobs, so any pre-lock snapshot can be stale once we own it
+        // (e.g. an old guard waking up after a new `on`).
         guard let lock = FileLock(path: env.opLockFile), lock.lockExclusive(timeout: 10) else {
             return false // guardPendingJobs is kept and retried on the next pass
         }
         defer { lock.release() }
-        if !fm.fileExists(atPath: env.stateFile.path) { return rollbackPendingAndExit(lockHeld: true) }
+        if !fm.fileExists(atPath: env.stateFile.path) {
+            return rollbackPendingAndExit()
+        }
         guard let freshState = JobStore.loadState(env) else {
             appendAction(["guard: state file unreadable; waiting"])
             return false
         }
-        if !freshState.on { return rollbackPendingAndExit(lockHeld: true) }
-        // Hermes is optional: a missing jobs.json means there is no cron integration to guard.
-        if !fm.fileExists(atPath: env.jobsFile.path) { return false }
-        guard let jobs = JobStore.loadJobsChecked(env) else {
-            appendAction(["guard: jobs.json unreadable; will retry"])
-            return false
-        }
-        guard let protect = JobStore.loadProtectChecked(env) else {
-            appendAction(["guard: protect file unreadable; will retry"])
-            return false
-        }
-        let pendingIds = Set(guardPendingJobs.map { $0.id })
-        // Any enabled, unprotected job must be paused while game mode is on — including one that
-        // the user re-enabled manually after the guard already paused it.
-        let targets = jobs.filter { job in
-            job.enabled && !JobStore.isProtected(job, protect) && !pendingIds.contains(job.id)
-        }
+        if !freshState.on { return rollbackPendingAndExit() }
         var lines: [String] = []
-        if !targets.isEmpty {
-            let results = pauseJobsConcurrently(targets)
-            for (job, ok) in zip(targets, results) {
-                if ok {
-                    if !guardPendingJobs.contains(where: { $0.id == job.id }) {
-                        guardPendingJobs.append(PausedJob(id: job.id, name: job.name))
+        // Hermes is optional: a missing jobs.json means there is no cron integration to guard.
+        if fm.fileExists(atPath: env.jobsFile.path) {
+            if let jobs = JobStore.loadJobsChecked(env) {
+                if let protect = JobStore.loadProtectChecked(env) {
+                    let pendingIds = Set(guardPendingJobs.map { $0.id })
+                    // Any enabled, unprotected job must be paused while game mode is on — including
+                    // one that the user re-enabled manually after the guard already paused it.
+                    let targets = jobs.filter { job in
+                        job.enabled && !JobStore.isProtected(job, protect) && !pendingIds.contains(job.id)
                     }
-                    lines.append("guard pause \(job.name) (\(job.id))")
+                    if !targets.isEmpty {
+                        let results = pauseJobsConcurrently(targets)
+                        for (job, ok) in zip(targets, results) {
+                            if ok {
+                                if !guardPendingJobs.contains(where: { $0.id == job.id }) {
+                                    guardPendingJobs.append(PausedJob(id: job.id, name: job.name))
+                                }
+                                lines.append("guard pause \(job.name) (\(job.id))")
+                            } else {
+                                lines.append("guard error  could not pause \(job.name) (\(job.id))")
+                            }
+                        }
+                    }
                 } else {
-                    lines.append("guard error  could not pause \(job.name) (\(job.id))")
-                }
-            }
-        }
-        if !guardPendingJobs.isEmpty {
-            var fresh = freshState
-            var existing = Set(fresh.pausedJobs.map { $0.id })
-            var added = 0
-            for pj in guardPendingJobs where !existing.contains(pj.id) {
-                fresh.pausedJobs.append(pj)
-                existing.insert(pj.id)
-                added += 1
-            }
-            if added > 0 {
-                if JobStore.saveState(env, fresh) {
-                    guardPendingJobs = []
-                } else {
-                    lines.append("guard: could not save state; will retry")
+                    lines.append("guard: protect file unreadable; will retry")
                 }
             } else {
-                guardPendingJobs = []
+                lines.append("guard: jobs.json unreadable; will retry")
             }
+        }
+        // Merge all guard-pending jobs into the state under the op lock so `off` restores them —
+        // whether they were paused in this pass or in an earlier one before a new `on` reset state.
+        if !guardPendingJobs.isEmpty {
+            let base = JobStore.loadState(env) ?? freshState
+            _ = mergeGuardPending(into: base, lines: &lines)
         }
         if !lines.isEmpty { appendAction(lines) }
         return false
     }
-    /// Resume any guard-pending jobs before exiting. If a resume fails, hand the jobs to the
-    /// restore queue; if even that fails keep them pending and stay alive to retry (returns false).
-    private func rollbackPendingAndExit(lockHeld: Bool) -> Bool {
-        var acquiredLock: FileLock?
-        if !lockHeld {
-            guard let lock = FileLock(path: env.opLockFile), lock.lockExclusive(timeout: 10) else {
-                appendAction(["guard: operation lock busy; rollback will retry"])
-                return false
-            }
-            acquiredLock = lock
+    /// Appends `guardPendingJobs` to `state` (dedupe by id) and saves it. Clears the pending list
+    /// on success; keeps it (for the next pass) when the state write failed.
+    @discardableResult
+    private func mergeGuardPending(into state: GameState, lines: inout [String]) -> Bool {
+        guard !guardPendingJobs.isEmpty else { return true }
+        var fresh = state
+        var existing = Set(fresh.pausedJobs.map { $0.id })
+        var added = 0
+        for pj in guardPendingJobs where !existing.contains(pj.id) {
+            fresh.pausedJobs.append(pj)
+            existing.insert(pj.id)
+            added += 1
         }
-        defer { acquiredLock?.release() }
+        guard added > 0 else {
+            guardPendingJobs = []
+            return true
+        }
+        if JobStore.saveState(env, fresh) {
+            guardPendingJobs = []
+            return true
+        }
+        lines.append("guard: could not save state; will retry")
+        return false
+    }
+    /// Resume any guard-pending jobs before exiting. Caller holds the op lock. State is re-read
+    /// here so a new `on` that started while we waited keeps the guard alive. Only jobs that are
+    /// still disabled are resumed (a job the user re-enabled is left alone). If a resume fails,
+    /// hand the jobs to the restore queue; if even that fails keep them pending and retry (false).
+    private func rollbackPendingAndExit() -> Bool {
+        if let state = JobStore.loadState(env), state.on {
+            // A new `on` started while we were waiting: keep guarding and merge instead of exiting.
+            var lines: [String] = []
+            _ = mergeGuardPending(into: state, lines: &lines)
+            if !lines.isEmpty { appendAction(lines) }
+            return false
+        }
         guard !guardPendingJobs.isEmpty else { return true }
         var lines: [String] = []
         let pending = guardPendingJobs
         guardPendingJobs = []
-        let failed = resumeCandidates(pending) { msg in lines.append("guard: \(msg)") }
+        let jobs = JobStore.loadJobsChecked(env)
+        var toResume: [PausedJob] = []
+        var skipped = 0
+        for pj in pending {
+            if !ProviderHook.isProviderJob(pj.id), let jobs {
+                if let job = jobs.first(where: { $0.id == pj.id }) {
+                    if job.enabled {
+                        skipped += 1 // user re-enabled it: do not touch
+                        continue
+                    }
+                } else {
+                    skipped += 1 // job no longer exists: nothing to resume
+                    continue
+                }
+            }
+            toResume.append(pj)
+        }
+        let failed = resumeCandidates(toResume) { msg in lines.append("guard: \(msg)") }
         if !failed.isEmpty {
             if enqueueResumeRetry(failed),
                ProcessRunner.spawnDetached(selfExecutable, args: ["--restore-worker"], env: env) > 0 {
@@ -155,7 +180,8 @@ extension GameEngine {
                 return false
             }
         }
-        lines.append("guard: game mode off; resumed \(pending.count - failed.count) job(s)")
+        lines.append("guard: game mode off; resumed \(toResume.count - failed.count) job(s)")
+        if skipped > 0 { lines.append("guard: skipped \(skipped) job(s) already re-enabled or removed") }
         appendAction(lines)
         return true
     }
