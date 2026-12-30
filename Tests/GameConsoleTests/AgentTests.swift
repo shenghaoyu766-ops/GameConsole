@@ -122,6 +122,80 @@ final class AgentTests: GameConsoleTestCase {
         XCTAssertFalse(AgentCatalog.isAvailable(AgentProvider(id: "empty"), env: fixture.env))
     }
 
+    func testHookArgvIsPreservedVerbatim() throws {
+        let fixture = try makeFixture(colima: false)
+        let spaced = fixture.root.appendingPathComponent("dir with space")
+        try FileManager.default.createDirectory(at: spaced, withIntermediateDirectories: true)
+        let hook = spaced.appendingPathComponent("hook")
+        try "#!/bin/sh\nexit 0\n".write(to: hook, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook.path)
+
+        let pause = [hook.path, "pause", "--tag", "A", "--tag", "B", "", "MiXeD", "--Dir", "/tmp/with space"]
+        let resume = [hook.path, "resume", "--tag", "A", "--tag", "B"]
+        try writeCatalog(fixture, [AgentProvider(
+            id: "demo", name: "Demo", kind: "scheduler", commands: [hook.path, hook.path, " "],
+            pause: pause, resume: resume
+        )])
+        let loaded = try XCTUnwrap(AgentCatalog.load(fixture.env).providers.first { $0.id == "demo" })
+        XCTAssertEqual(loaded.pause, pause, "hook argv must keep order, repeats, empty and literal args")
+        XCTAssertEqual(loaded.resume, resume)
+        XCTAssertEqual(loaded.commands, [hook.path], "commands still use the deduplicating clean()")
+        XCTAssertTrue(loaded.isHook)
+        XCTAssertTrue(AgentCatalog.isAvailable(loaded, env: fixture.env))
+    }
+
+    func testHookArgvLimitsRejectWholeHook() throws {
+        let fixture = try makeFixture(colima: false)
+        let script = fixture.root.appendingPathComponent("hook.sh").path
+        let tooMany = [script, "pause"] + (0..<15).map { "--flag\($0)" }
+        XCTAssertEqual(tooMany.count, 17)
+        let longArg = [script, String(repeating: "x", count: 513)]
+        let rejected: [(String, [String], [String])] = [
+            ("too many args", tooMany, [script, "resume"]),
+            ("oversized arg", [script, "pause"], longArg),
+            ("empty argv0", ["", "pause"], [script, "resume"]),
+            ("blank argv0", ["   ", "pause"], [script, "resume"]),
+            ("control char argv0", ["/bin/sh\n", "pause"], [script, "resume"]),
+            ("empty argv", [], [script, "resume"]),
+        ]
+        for (label, pause, resume) in rejected {
+            try writeCatalog(fixture, [AgentProvider(id: "demo", name: "Demo", kind: "scheduler",
+                                                     pause: pause, resume: resume)])
+            let loaded = try XCTUnwrap(AgentCatalog.load(fixture.env).providers.first { $0.id == "demo" })
+            XCTAssertNil(loaded.pause, "\(label): pause must be rejected")
+            XCTAssertNil(loaded.resume, "\(label): resume must be rejected with it")
+            XCTAssertFalse(loaded.isHook, label)
+        }
+        // Exactly at the limits is accepted.
+        let atLimit = [script] + (0..<15).map { _ in String(repeating: "a", count: 512) }
+        XCTAssertEqual(atLimit.count, 16)
+        try writeCatalog(fixture, [AgentProvider(id: "demo", name: "Demo", kind: "scheduler",
+                                                 pause: atLimit, resume: [script, "resume"])])
+        let ok = try XCTUnwrap(AgentCatalog.load(fixture.env).providers.first { $0.id == "demo" })
+        XCTAssertEqual(ok.pause, atLimit)
+        XCTAssertTrue(ok.isHook)
+    }
+
+    func testHookRunnerPassesLiteralArgvToExecutable() throws {
+        let fixture = try makeFixture(colima: false)
+        let log = fixture.root.appendingPathComponent("argv.log")
+        let hook = fixture.root.appendingPathComponent("argv-hook.sh")
+        let text = """
+        #!/bin/sh
+        for a in "$@"; do printf '%s\\n' "$a"; done >> '\(log.path)'
+        exit 0
+        """
+        try text.write(to: hook, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook.path)
+        let pause = [hook.path, "pause", "--tag", "A", "--tag", "B", "", "--Tag", "C"]
+        try writeCatalog(fixture, [AgentProvider(id: "demo", name: "Demo", kind: "scheduler",
+                                                 commands: [hook.path], pause: pause,
+                                                 resume: [hook.path, "resume"])])
+        let provider = try XCTUnwrap(AgentCatalog.load(fixture.env).providers.first { $0.id == "demo" })
+        XCTAssertTrue(ProviderHook.pause(provider, env: fixture.env))
+        XCTAssertEqual(fixture.readText(log), "pause\n--tag\nA\n--tag\nB\n\n--Tag\nC\n")
+    }
+
     // MARK: Custom task hooks
 
     func testCustomProviderPauseRestoreAndStatus() throws {
@@ -362,5 +436,160 @@ final class AgentTests: GameConsoleTestCase {
         XCTAssertTrue(on.output.contains("quit demoagent (pid \(pid))"), on.output)
         XCTAssertTrue(fixture.waitUntil(timeout: 3) { !ProcessTable.isRunning(pid) })
         XCTAssertTrue(engine.turnOff(now: true).ok)
+    }
+
+    func testProcessMatchingUsesOnlyInterpreterEntryPoint() {
+        let codex = AgentProvider(id: "codex", kind: "cli", processes: ["codex"])
+        let claude = AgentProvider(id: "claude-code", kind: "cli", processes: ["claude"])
+        // Arguments that merely mention the CLI are not the CLI.
+        XCTAssertFalse(AgentControl.processMatches(provider: codex, name: "python3",
+                                                   args: ["python3", "train.py", "--output", "/work/codex"]))
+        XCTAssertFalse(AgentControl.processMatches(provider: codex, name: "node",
+                                                   args: ["node", "server.js", "--bin", "/usr/local/bin/codex"]))
+        XCTAssertFalse(AgentControl.processMatches(provider: codex, name: "bash",
+                                                   args: ["bash", "-c", "codex --version"]))
+        XCTAssertFalse(AgentControl.processMatches(provider: codex, name: "bash",
+                                                   args: ["bash", "-lc", "codex --version"]))
+        XCTAssertFalse(AgentControl.processMatches(provider: codex, name: "python3",
+                                                   args: ["python3", "-c", "import codex; codex.run()"]))
+        XCTAssertFalse(AgentControl.processMatches(provider: codex, name: "python3",
+                                                   args: ["python3", "-m", "train.codex", "--out", "/work"]))
+        XCTAssertFalse(AgentControl.processMatches(provider: codex, name: "env",
+                                                   args: ["env", "PYTHONPATH=/work/codex", "python3", "train.py"]))
+        XCTAssertFalse(AgentControl.processMatches(provider: codex, name: "train",
+                                                   args: ["train", "--output", "/work/codex"]))
+        // Interpreter invocations that really run the CLI.
+        XCTAssertTrue(AgentControl.processMatches(provider: codex, name: "node",
+                                                  args: ["node", "/usr/local/bin/codex", "--resume"]))
+        XCTAssertTrue(AgentControl.processMatches(provider: claude, name: "python3",
+                                                  args: ["python3", "/opt/x/claude"]))
+        XCTAssertTrue(AgentControl.processMatches(provider: codex, name: "python3",
+                                                  args: ["python3", "-u", "-m", "codex", "run"]))
+        XCTAssertTrue(AgentControl.processMatches(provider: codex, name: "python3",
+                                                  args: ["python3", "-W", "ignore", "/usr/local/bin/codex"]))
+        XCTAssertTrue(AgentControl.processMatches(provider: codex, name: "env",
+                                                  args: ["env", "PYTHONUNBUFFERED=1", "python3", "/opt/x/codex"]))
+        XCTAssertTrue(AgentControl.processMatches(provider: codex, name: "codex", args: []))
+        // Cloud providers are never quit targets.
+        let cloud = AgentProvider(id: "cloud", kind: "cloud", processes: ["codex"])
+        XCTAssertFalse(AgentControl.processMatches(provider: cloud, name: "codex", args: []))
+    }
+
+    func testQuitTargetsExcludesOwnProcessAndAncestors() {
+        var names: [String] = []
+        let ownPath = ProcessTable.path(of: getpid())
+        if !ownPath.isEmpty { names.append(ProcessTable.baseName(ownPath)) }
+        let parent = getppid()
+        if parent > 1 {
+            let parentPath = ProcessTable.path(of: parent)
+            if !parentPath.isEmpty { names.append(ProcessTable.baseName(parentPath)) }
+        }
+        XCTAssertFalse(names.isEmpty, "could not resolve own executable name")
+        let provider = AgentProvider(id: "self", kind: "cli", processes: names)
+        let targets = AgentControl.quitTargets([provider])
+        XCTAssertFalse(targets.processes.contains { $0.identity.pid == getpid() })
+        if parent > 1 {
+            XCTAssertFalse(targets.processes.contains { $0.identity.pid == parent })
+        }
+    }
+
+    func testQuitTargetsSkipsLocalModelProcesses() throws {
+        let fixture = try makeFixture(colima: false)
+        let splashProvider = AgentProvider(id: "splash", kind: "model", processes: ["splash"])
+        let splashPath = try fixture.makeSleeper(named: "splash")
+        let engine = Process()
+        engine.executableURL = URL(fileURLWithPath: splashPath)
+        engine.arguments = ["serve-native", "/m"]
+        try engine.run()
+        let cli = Process()
+        cli.executableURL = URL(fileURLWithPath: splashPath)
+        cli.arguments = ["--chat"]
+        try cli.run()
+        let serverPath = try fixture.makeSleeper(named: "python3")
+        let server = Process()
+        server.executableURL = URL(fileURLWithPath: serverPath)
+        server.arguments = ["-u", "-P", "-m", "server.server", "/m", "--model", "m",
+                            "--binary", splashPath, "--port", "8099", "--serve-record", "/tmp/r.json"]
+        try server.run()
+        defer {
+            for p in [engine, cli, server] where p.isRunning { p.terminate(); p.waitUntilExit() }
+        }
+        let ePID = engine.processIdentifier, cPID = cli.processIdentifier, sPID = server.processIdentifier
+        XCTAssertTrue(fixture.waitUntil(timeout: 2) {
+            ProcessTable.isRunning(ePID) && ProcessTable.isRunning(cPID) && ProcessTable.isRunning(sPID)
+        })
+        let models = ProcessTable.localModelProcesses()
+        XCTAssertTrue(models.contains { $0.id.pid == ePID && $0.role == .splashEngine },
+                      "sanity: fake engine is recognised as a local model process")
+        XCTAssertTrue(models.contains { $0.id.pid == sPID && $0.role == .splashServer },
+                      "sanity: fake Splash server wrapper is recognised")
+
+        let targets = AgentControl.quitTargets([splashProvider])
+        let pids = Set(targets.processes.map { $0.identity.pid })
+        XCTAssertTrue(pids.contains(cPID), "a plain splash CLI is still an agent quit target")
+        XCTAssertFalse(pids.contains(ePID), "the Splash engine is excluded from agent quit")
+        XCTAssertFalse(pids.contains(sPID), "the Splash python server wrapper is excluded from agent quit")
+    }
+
+    func testUnloadDisabledWithQuitEnabledKeepsSplashEngineRunning() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([])
+        let provider = AgentProvider(id: "splash", name: "Splash", kind: "model", processes: ["splash"])
+        try writeCatalog(fixture, [provider])
+        let splashPath = try fixture.makeSleeper(named: "splash")
+        let engine = Process()
+        engine.executableURL = URL(fileURLWithPath: splashPath)
+        engine.arguments = ["serve-native", "/m"]
+        try engine.run()
+        let serverPath = try fixture.makeSleeper(named: "python3")
+        let server = Process()
+        server.executableURL = URL(fileURLWithPath: serverPath)
+        server.arguments = ["-u", "-P", "-m", "server.server", "/m", "--model", "m",
+                            "--binary", splashPath, "--port", "8099", "--serve-record", "/tmp/r.json"]
+        try server.run()
+        defer {
+            for p in [engine, server] where p.isRunning { p.terminate(); p.waitUntilExit() }
+        }
+        let ePID = engine.processIdentifier, sPID = server.processIdentifier
+        XCTAssertTrue(fixture.waitUntil(timeout: 2) {
+            ProcessTable.isRunning(ePID) && ProcessTable.isRunning(sPID)
+        })
+        // Never let this test SIGTERM an unrelated splash-named process on a developer's host.
+        let foreign = AgentControl.quitTargets([provider]).processes.filter { t in
+            let pid = t.identity.pid
+            return pid != ePID && pid != sPID && !ProcessTable.ancestorPIDs().contains(pid)
+        }
+        if !foreign.isEmpty {
+            throw XCTSkip("unrelated splash-named process(es) running on this host: \(foreign.map { $0.identity.pid })")
+        }
+
+        // (unloadModels=true, quitAgentApps=true): the plan only unloads, never quits the engine.
+        saveSettings(fixture) { s in
+            s.pauseCron = false
+            s.unloadModels = true
+            s.quitAgentApps = true
+            s.stopColima = false
+        }
+        let dry = fixture.engine.turnOn(dryRun: true)
+        XCTAssertTrue(dry.ok, dry.output)
+        XCTAssertTrue(dry.output.contains("plan  unload"), dry.output)
+        XCTAssertFalse(dry.output.contains("(pid \(ePID))"), dry.output)
+        XCTAssertFalse(dry.output.contains("(pid \(sPID))"), dry.output)
+        XCTAssertTrue(ProcessTable.isRunning(ePID), "dry run must not unload anything")
+
+        // (unloadModels=false, quitAgentApps=true): the reported bug — quit must leave them alone.
+        saveSettings(fixture) { s in
+            s.pauseCron = false
+            s.unloadModels = false
+            s.quitAgentApps = true
+            s.stopColima = false
+        }
+        let on = fixture.engine.turnOn()
+        XCTAssertTrue(on.ok, on.output)
+        XCTAssertFalse(on.output.contains("(pid \(ePID))"), on.output)
+        XCTAssertFalse(on.output.contains("(pid \(sPID))"), on.output)
+        XCTAssertTrue(ProcessTable.isRunning(ePID), "engine must survive when model unload is disabled")
+        XCTAssertTrue(ProcessTable.isRunning(sPID), "Splash server must survive when model unload is disabled")
+        XCTAssertTrue(fixture.engine.turnOff(now: true).ok)
     }
 }

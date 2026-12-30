@@ -4,6 +4,28 @@ import Foundation
 // (`<HERMES_HOME>/state/game-mode-agents.json`). Detection is data-driven: apps/processes/commands
 // identify a provider; only providers with both pause and resume argv are task hooks.
 
+/// Limits for a custom hook argv array (including argv[0]).
+private let hookArgvMaxCount = 16
+private let hookArgMaxLength = 512
+
+/// argv[0] must name an executable: non-empty, bounded, no control characters (paths with spaces
+/// are fine).
+private func isValidHookExecutable(_ raw: String) -> Bool {
+    guard !raw.isEmpty, raw.count <= hookArgMaxLength,
+          !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+    return raw.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value != 0x7F }
+}
+
+/// Validates a custom hook argv without rewriting it: order, literal values and empty arguments
+/// are preserved (`tool pause --tag A --tag B` is never deduped, lowercased or trimmed). Any
+/// violation (too many items, oversized argument, bad argv[0]) rejects the whole hook.
+private func cleanHookArgv(_ argv: [String]?) -> [String]? {
+    guard let argv, !argv.isEmpty, argv.count <= hookArgvMaxCount else { return nil }
+    guard let exe = argv.first, isValidHookExecutable(exe) else { return nil }
+    guard argv.allSatisfy({ $0.count <= hookArgMaxLength }) else { return nil }
+    return argv
+}
+
 public struct AgentProvider: Codable, Equatable, Sendable {
     public var id: String
     public var name: String
@@ -68,7 +90,7 @@ public struct AgentProvider: Codable, Equatable, Sendable {
         p.apps = clean(apps)
         p.processes = clean(processes)
         p.commands = clean(commands)
-        if let pa = pause.map(clean), let re = resume.map(clean), !pa.isEmpty, !re.isEmpty {
+        if let pa = cleanHookArgv(pause), let re = cleanHookArgv(resume) {
             p.pause = pa
             p.resume = re
         } else {
@@ -159,12 +181,10 @@ public enum AgentCatalog {
         return (list, nil)
     }
 
+    /// Availability uses the same resolver as execution (see `HermesEnv.resolveCommand`):
+    /// path-like commands expand `~` and must be executable; bare names come from PATH only.
     static func executableExists(_ raw: String, env: HermesEnv) -> Bool {
-        let cmd = (raw as NSString).expandingTildeInPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cmd.isEmpty else { return false }
-        if cmd.contains("/") { return FileManager.default.isExecutableFile(atPath: cmd) }
-        let path = env.childEnvironment()["PATH"] ?? ""
-        return HermesEnv.findInPath(cmd, env: ["PATH": path]) != nil
+        HermesEnv.resolveCommand(raw, pathEnv: env.childEnvironment()["PATH"]) != nil
     }
 
     /// Hooks run only when their executable is installed (commands, else the pause argv[0]).

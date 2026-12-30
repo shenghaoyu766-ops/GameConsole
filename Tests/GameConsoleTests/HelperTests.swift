@@ -81,6 +81,74 @@ final class HelperTests: GameConsoleTestCase {
         XCTAssertTrue(path.contains("/.local/bin"), path)
     }
 
+    func testExecutableResolutionExpandsTildeAndRequiresExecutable() throws {
+        let fm = FileManager.default
+        let fixture = try makeFixture(colima: false)
+        let name = ".gc-resolve-\(UUID().uuidString.prefix(8).lowercased())"
+        let file = fm.homeDirectoryForCurrentUser.appendingPathComponent(name)
+        try "#!/bin/sh\necho tilde-ok\nexit 0\n".write(to: file, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        defer { try? fm.removeItem(at: file) }
+
+        XCTAssertEqual(HermesEnv.resolveCommand("~/" + name, pathEnv: "/usr/bin:/bin"), file.path)
+        XCTAssertTrue(AgentCatalog.executableExists("~/" + name, env: fixture.env))
+        let run = ProcessRunner.runAndWait("~/" + name, args: [], env: fixture.env)
+        XCTAssertEqual(run.status, 0, run.output)
+        XCTAssertTrue(run.output.contains("tilde-ok"), run.output)
+        XCTAssertNil(HermesEnv.resolveCommand("~/" + name + "-missing", pathEnv: "/usr/bin:/bin"))
+
+        // Paths must be executable files: directories and non-executable files do not resolve.
+        XCTAssertNil(HermesEnv.resolveCommand("~", pathEnv: "/usr/bin:/bin"))
+        XCTAssertNil(HermesEnv.resolveCommand("/nonexistent/gc-missing", pathEnv: "/usr/bin:/bin"))
+        XCTAssertFalse(AgentCatalog.executableExists("/nonexistent/gc-missing", env: fixture.env))
+        let plain = fixture.root.appendingPathComponent("not-executable")
+        try "#!/bin/sh\nexit 0\n".write(to: plain, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: plain.path)
+        XCTAssertNil(HermesEnv.resolveCommand(plain.path, pathEnv: "/usr/bin:/bin"))
+        XCTAssertFalse(AgentCatalog.executableExists(plain.path, env: fixture.env))
+        let notExec = ProcessRunner.runAndWait(plain.path, args: [], env: fixture.env)
+        XCTAssertEqual(notExec.status, 127, notExec.output)
+        XCTAssertTrue(notExec.output.contains("not found or not executable"), notExec.output)
+    }
+
+    func testBareCommandNeverResolvesFromWorkingDirectory() throws {
+        let fm = FileManager.default
+        let fixture = try makeFixture(colima: false)
+        let dir = fixture.root.appendingPathComponent("cwd stub")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let stubName = "gcresolve-\(UUID().uuidString.prefix(8).lowercased())"
+        let stub = dir.appendingPathComponent(stubName)
+        try "#!/bin/sh\necho stub-ran\nexit 0\n".write(to: stub, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
+        let oldCwd = fm.currentDirectoryPath
+        XCTAssertTrue(fm.changeCurrentDirectoryPath(dir.path))
+        defer { _ = fm.changeCurrentDirectoryPath(oldCwd) }
+
+        // A bare command is searched in PATH only — ./<name> in the working directory never wins.
+        XCTAssertNil(HermesEnv.resolveCommand(stubName, pathEnv: "/usr/bin:/bin"))
+        XCTAssertFalse(AgentCatalog.executableExists(stubName, env: fixture.env))
+        let refused = ProcessRunner.runAndWait(stubName, args: [], env: fixture.env)
+        XCTAssertEqual(refused.status, 127, refused.output)
+        XCTAssertTrue(refused.output.contains("not found or not executable"), refused.output)
+        XCTAssertFalse(refused.output.contains("stub-ran"), refused.output)
+        XCTAssertEqual(ProcessRunner.spawnDetached(stubName, args: [], env: fixture.env), -1)
+        let missing = "gcdmissing-\(UUID().uuidString.prefix(8).lowercased())"
+        XCTAssertNil(HermesEnv.resolveCommand(missing, pathEnv: "/usr/bin:/bin"))
+        XCTAssertEqual(ProcessRunner.runAndWait(missing, args: [], env: fixture.env).status, 127)
+
+        // With the directory on PATH, detection and execution both find it.
+        let oldPath = ProcessInfo.processInfo.environment["PATH"]
+        setenv("PATH", dir.path, 1)
+        defer {
+            if let oldPath { setenv("PATH", oldPath, 1) } else { unsetenv("PATH") }
+        }
+        XCTAssertEqual(HermesEnv.resolveCommand(stubName, pathEnv: dir.path), stub.path)
+        XCTAssertTrue(AgentCatalog.executableExists(stubName, env: fixture.env))
+        let viaPath = ProcessRunner.runAndWait(stubName, args: [], env: fixture.env)
+        XCTAssertEqual(viaPath.status, 0, viaPath.output)
+        XCTAssertTrue(viaPath.output.contains("stub-ran"), viaPath.output)
+    }
+
     func testByteFormatting() {
         XCTAssertEqual(Sampler.formatBytes(0), "0 B")
         XCTAssertEqual(Sampler.formatBytes(1023), "1023 B")

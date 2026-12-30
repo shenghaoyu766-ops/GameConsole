@@ -42,15 +42,18 @@ enum ProcessRunner {
             }
         }
     }
-    static func resolveExecutable(_ executable: String, pathEnv: String?) -> String {
-        if executable.contains("/") { return executable }
-        let path = pathEnv ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        return HermesEnv.findInPath(executable, env: ["PATH": path]) ?? executable
+    /// Resolve a command exactly like availability detection does (`HermesEnv.resolveCommand`):
+    /// path-like values expand `~` and must be executable; bare names are searched in PATH only.
+    /// Returns nil instead of falling back to a relative (cwd) path.
+    static func resolveExecutable(_ executable: String, pathEnv: String?) -> String? {
+        HermesEnv.resolveCommand(executable, pathEnv: pathEnv)
     }
     /// Run to completion, capturing stdout+stderr (no pipe deadlock), killing on timeout.
     static func runAndWait(_ executable: String, args: [String] = [], env: HermesEnv, timeout: TimeInterval = 60) -> RunResult {
         let childEnv = env.childEnvironment()
-        let exe = resolveExecutable(executable, pathEnv: childEnv["PATH"])
+        guard let exe = resolveExecutable(executable, pathEnv: childEnv["PATH"]) else {
+            return RunResult(status: 127, output: "error: command not found or not executable: \(executable)")
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: exe)
         process.arguments = args
@@ -94,7 +97,7 @@ enum ProcessRunner {
     @discardableResult
     static func spawnDetached(_ executable: String, args: [String] = [], env: HermesEnv) -> pid_t {
         let childEnv = env.childEnvironment()
-        let exe = resolveExecutable(executable, pathEnv: childEnv["PATH"])
+        guard let exe = resolveExecutable(executable, pathEnv: childEnv["PATH"]) else { return -1 }
         var actions: posix_spawn_file_actions_t? = nil
         posix_spawn_file_actions_init(&actions)
         defer { posix_spawn_file_actions_destroy(&actions) }
