@@ -119,6 +119,9 @@ public struct PausedJob: Equatable, Hashable, Sendable {
     }
 }
 
+/// State of an active game-mode session. Restoring covers paused jobs, colima and the Hermes
+/// gateway only: local models are unloaded without persisting their launch arguments, so they
+/// are never relaunched automatically and must be reloaded on demand.
 public struct GameState: Equatable, Sendable {
     public var on: Bool
     public var since: String
@@ -168,13 +171,13 @@ public struct JobInfo: Equatable, Identifiable, Sendable {
         self.nextRunAt = nextRunAt
         self.script = script
     }
-    /// True when the job is not runnable by the scheduler (manually disabled or paused).
-    public var isPaused: Bool {
-        if !enabled { return true }
-        if let state, state == "paused" { return true }
-        if pausedAt != nil { return true }
-        return false
-    }
+    /// True when the job is not runnable by the scheduler. `enabled` is authoritative (Hermes
+    /// semantics, see `EngineTests`): stale `state: "paused"` / `paused_at` markers left on an
+    /// enabled job do NOT make it paused — the engine pauses it on `on` and skips it as already
+    /// active on `off`, and the dashboard shows it as active too.
+    public var isPaused: Bool { !enabled }
+    /// True when an enabled job still carries stale pause markers from an earlier pause.
+    public var hasStalePauseMarkers: Bool { enabled && (state == "paused" || pausedAt != nil) }
 }
 
 /// Three-state status for files the CLI reports on: missing vs readable vs corrupt/IO error.
@@ -241,6 +244,7 @@ public struct ProcSample: Identifiable, Equatable, Sendable {
     public let name: String
     public let path: String
     public let cpuPct: Double
+    /// Resident set size in bytes (`ri_resident_size`).
     public let rssBytes: UInt64
     /// Start-time identity (from proc_bsdinfo) so a confirmation/sample can be re-verified
     /// against pid reuse even when the executable path is identical.

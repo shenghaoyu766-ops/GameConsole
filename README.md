@@ -44,16 +44,17 @@
 
 <h2 id="overview">💡 项目简介 / Overview</h2>
 
-**English** — Game Console is a native macOS menu-bar app and `game-mode` CLI that shows live CPU, GPU, memory, local-model and scheduled-task status, and frees resources before a game session with one click: it pauses scheduled tasks, unloads local model processes, stops colima and restores everything afterwards. It is a single Swift binary with an in-process sampler (no child processes, no network access), optional Hermes / Ollama / Splash / colima integration, and a 32-provider agent compatibility catalog.
+**English** — Game Console is a native macOS menu-bar app and `game-mode` CLI that shows live CPU, GPU, memory, local-model and scheduled-task status, and frees resources before a game session with one click: it pauses scheduled tasks, unloads local model processes, stops colima and optionally suspends the launchd Hermes gateway, then restores the paused tasks, colima and gateway afterwards. Unloaded local models are **not** relaunched automatically (their launch arguments are not saved) — reload them on demand. It is a single Swift binary with an in-process sampler (no child processes, no network access), optional Hermes / Ollama / Splash / colima integration, and a 32-provider agent compatibility catalog.
 
-**中文** — Game Console 是一款原生 macOS 菜单栏应用兼 `game-mode` 命令行工具：实时显示 CPU、GPU、内存、本地模型与定时任务状态，并可一键进入「游戏模式」在游戏前释放系统资源（暂停定时任务、卸载本地模型、停止 colima，结束后自动恢复）。整个应用是单个 Swift 二进制，全程进程内采样（不启动子进程、不访问网络），可选接入 Hermes / Ollama / Splash / colima，并内置 32 个 Agent 兼容目录。
+**中文** — Game Console 是一款原生 macOS 菜单栏应用兼 `game-mode` 命令行工具：实时显示 CPU、GPU、内存、本地模型与定时任务状态，并可一键进入「游戏模式」在游戏前释放系统资源（暂停定时任务、卸载本地模型、停止 colima，可选暂停由 launchd 托管的 Hermes 网关，结束后自动恢复定时任务、colima 与网关）。被卸载的本地模型**不会**自动重新加载（未保存其启动参数），需按需重新加载。整个应用是单个 Swift 二进制，全程进程内采样（不启动子进程、不访问网络），可选接入 Hermes / Ollama / Splash / colima，并内置 32 个 Agent 兼容目录。
 
 - Menu-bar app (no Dock icon) with a native-glass SwiftUI popover, icon-only menu bar item
 - `game-mode` CLI: `on [--dry-run]`, `off [--now]`, `status`, `--help`, `--version`
 - **All sampling in-process** (no `top` / `ioreg` / `ps` child processes, no network access)
 - **Adaptive game mode**: pauses every enabled Hermes cron job, runs optional local task hooks,
   stops colima, unloads local model processes (`llama-server` runners and Splash), and restores
-  them afterwards — or just unloads models / stops colima when optional parts are absent
+  the paused tasks, colima and gateway afterwards — unloaded models must be reloaded on demand;
+  or just unloads models / stops colima when optional parts are absent
 - **Agent compatibility catalog**: 32 built-in providers (Claude Cowork, ChatGPT Work, Cursor,
   Claude Code, Codex, Copilot, Ollama, LM Studio, Jan, Zapier, Make, …) for detection and optional
   graceful quit; user-defined task hooks via `game-mode-agents.json` (see matrix below)
@@ -243,10 +244,10 @@ resumes everything at once, and also flushes a pending queue when game mode is a
 | Custom task hooks (optional) | Runs `pause`/`resume` argv hooks from the user catalog for available, unprotected providers when `暂停定时任务` is on. Each hook is recorded as a `provider:<id>` job and reuses the same staggered restore queue, retries, sleep re-stagger, protect shield and failure banner. Hook commands use argv arrays (no shell), 30 s timeout; a failed pause is a warning and is not recorded; hooks do not arm a guard. |
 | Guard (optional) | After pausing, a detached `--guard` process watches the cron and state directories (FSEvents + a 60 s safety tick). New or manually re-enabled unprotected jobs are paused within ~1 s and appended to `game-mode.json`. Runs until game mode is turned off. |
 | Local agents (optional) | When `优雅退出本地 Agent` is on, sends graceful quit to catalog apps/CLIs that are currently running (never force-kills; never targets Game Console or its ancestors; quit apps are not relaunched on exit). A Hermes gateway managed by launchd (`~/Library/LaunchAgents/ai.hermes.gateway.plist`) is **unloaded with `launchctl bootout` instead of being killed**: otherwise launchd `KeepAlive` revives it seconds later and Hermes pushes "Gateway online" while game mode is still on. `launchctl bootstrap` reloads the plist on `off`. Off by default. |
-| Models | Unloads every `llama-server` runner (exact basename) and Splash's engine (`splash serve-native`, display name `Splash`) plus its Python server wrapper (`python -m server.server … --binary … --serve-record …`). SIGTERM goes to servers, standalone engines and runners first; Splash servers stop their engines gracefully, and any survivor is SIGKILLed after 2 s, re-verifying path + start time (pid-reuse safe). Only the engine is counted as a loaded model; the server wrapper holds no weights. |
+| Models | Unloads every `llama-server` runner (exact basename) and Splash's engine (`splash serve-native`, display name `Splash`) plus its Python server wrapper (`python -m server.server … --binary … --serve-record …`). SIGTERM goes to servers, standalone engines and runners first; Splash servers stop their engines gracefully, and any survivor is SIGKILLed after 2 s, re-verifying path + start time (pid-reuse safe). Only the engine is counted as a loaded model; the server wrapper holds no weights. Unloaded models are **not** relaunched on exit (their launch arguments are not saved) — reload them on demand. |
 | Colima | If `colima status` says it is running, runs `colima stop` (~10–20 s) and records `colima_stopped`. |
 | State | `<HERMES_HOME>/state/game-mode.json`: `{version, on, since, paused_jobs:[{id,name}], colima_stopped, hermes_gateway_suspended, free_before, free_after}`. Written as soon as jobs are paused (before the slow model/colima work), so Ctrl-C or a crash never orphans paused jobs. The gateway flag is persisted before `launchctl bootout`, so a crash during the 5 s teardown still restores the gateway on `off`. |
-| Restore | `off` resumes only jobs that game mode paused and that are still disabled; jobs resumed by the user or removed are skipped. `hermes cron resume` is never called on an already-enabled job (it would re-arm a stale `next_run`). A failed resume is retried (+30 s, 6 attempts), parked for an hour once, and then dropped with a manual command log line. A sleep gap >90 s re-staggers remaining dues. |
+| Restore | `off` resumes only jobs that game mode paused and that are still disabled; jobs resumed by the user or removed are skipped. `hermes cron resume` is never called on an already-enabled job (it would re-arm a stale `next_run`). A failed resume is retried (+30 s, 6 attempts), parked for an hour once, and then dropped with a log line and a restore-failure notice carrying the job id and the manual recovery entry (e.g. `hermes cron resume <id>`); once dropped, `off --now` can no longer restore it. A sleep gap >90 s re-staggers remaining dues. Local models are not relaunched by `off` — reload them on demand. |
 | Adoption | Running `on` while a restore queue is still draining adopts those jobs; the queue file is kept until the new state is durable, so a failed `on` never loses them. `colima_pending` and `hermes_gateway_pending` are adopted too. On `off`, the Hermes gateway is restored immediately (not staggered); if `bootstrap` fails it is queued and retried by the worker alongside jobs/colima. |
 
 Queue file: `game-mode-restore.json`; logs: `game-mode.log` / `game-mode-restore.log` (both rotate
@@ -276,12 +277,14 @@ start attempt timed out after ~600 s (`RuntimeError: Failed to start the Hindsig
 - 定时任务: every Hermes job with status dot (green enabled / orange paused by game mode / gray
   disabled), schedule or next-run time, shield toggle (protect = never pause). Paused custom task
   hooks appear as extra orange rows (`custom hook`). Scrolls above 4 jobs.
-- 本地模型: model name + RSS (Ollama `name:tag` resolved from manifests for `llama-server` blob
+- 本地模型: model name + RSS (resident set size from `ri_resident_size`; Ollama `name:tag` resolved from manifests for `llama-server` blob
   paths, or GGUF filename minus extension; falls back to `llama-server`/`Splash`; hover shows the
   full executable path). 占用最高（当前用户）: top 3 CPU processes
   with one-click 结束 (SIGTERM; verifies the pid still belongs to the same executable path first).
   macOS denies `proc_pid_rusage` for processes owned by other users, so system/root daemons are not
-  listed (the UI says so) rather than showing inaccurate numbers.
+  listed (the UI says so) rather than showing inaccurate numbers. Local-model sampling (CLI
+  `status` and the panel) uses the same rusage-readable snapshot, so other-user model processes
+  are neither counted nor listed and unload skips them too.
 - 最近操作 log card; footer 退出 + `game-mode on | off | status`.
 
 ### Settings (gear icon)
@@ -312,7 +315,9 @@ next login" under 登录时自动启动.
   permission needed); survives panel closure and reschedules when language/setting changes.
 - **恢复失败时通知 / Notify on restore failure** — on by default. When the restore worker
   permanently gives up on a job it posts a distributed notification and the app shows the same
-  in-app banner (top-right, auto-dismisses after 10 s, full-screen-friendly).
+  in-app banner (top-right, auto-dismisses after 10 s, full-screen-friendly) with the job id and
+  the manual recovery command (`hermes cron resume <id>` or the hook's resume entry); the job has
+  already left the restore queue so `off --now` cannot restore it.
 
 **采样与性能 / Sampling & Performance**
 

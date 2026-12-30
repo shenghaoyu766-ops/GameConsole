@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Resolves human-readable model names for local model engine processes.
 enum LocalModelName {
@@ -57,14 +58,29 @@ enum OllamaModelCatalog {
     private static var digestToName: [String: String] = [:]
     private static var loaded = false
     private static var lastLoad = Date.distantPast
+    /// Positive AND negative cache entries expire after this interval so renaming or deleting a
+    /// manifest is picked up within `cacheTTL` even while the same blob stays loaded (previously a
+    /// positive hit was returned forever, keeping a stale tag name).
+    static let cacheTTL: TimeInterval = 60
+    /// Test seams (never set in production code): fake clock and manifest root.
+    static var testNow: (() -> Date)?
+    static var testModelsRoot: URL?
+    static func resetCacheForTests() {
+        lock.lock()
+        defer { lock.unlock() }
+        digestToName = [:]
+        loaded = false
+        lastLoad = .distantPast
+    }
 
     static func modelName(forBlobPath path: String) -> String? {
         guard let digest = blobDigest(fromPath: path) else { return nil }
         lock.lock()
         defer { lock.unlock() }
-        if !loaded { loadLocked() }
-        if let name = digestToName[digest] { return name }
-        if Date().timeIntervalSince(lastLoad) > 60 { loadLocked() }
+        let now = testNow?() ?? Date()
+        if !loaded || now.timeIntervalSince(lastLoad) >= Self.cacheTTL {
+            loadLocked(now: now)
+        }
         return digestToName[digest]
     }
     static func blobDigest(fromPath path: String) -> String? {
@@ -94,16 +110,28 @@ enum OllamaModelCatalog {
             .compactMap { $0["digest"] as? String }
         return model.isEmpty ? all : model
     }
-    private static func loadLocked() {
-        lastLoad = Date()
+    private static func realPath(_ path: String) -> String {
+        guard let resolved = realpath(path, nil) else { return path }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+    private static func loadLocked(now: Date) {
+        lastLoad = now
         digestToName = [:]
         let fm = FileManager.default
-        let envBase = ProcessInfo.processInfo.environment["OLLAMA_MODELS"] ?? ""
-        let base = envBase.isEmpty
-            ? fm.homeDirectoryForCurrentUser.appendingPathComponent(".ollama/models")
-            : URL(fileURLWithPath: (envBase as NSString).expandingTildeInPath)
+        let base: URL
+        if let testRoot = testModelsRoot {
+            base = testRoot
+        } else if let envBase = ProcessInfo.processInfo.environment["OLLAMA_MODELS"], !envBase.isEmpty {
+            base = URL(fileURLWithPath: (envBase as NSString).expandingTildeInPath)
+        } else {
+            base = fm.homeDirectoryForCurrentUser.appendingPathComponent(".ollama/models")
+        }
         for dirName in ["manifests", "manifests-v2"] {
-            let root = base.appendingPathComponent(dirName)
+            // `FileManager.enumerator` yields real paths (/private/var/...); canonicalize the root
+            // with realpath(3) so the prefix comparison matches (URL.resolvingSymlinksInPath keeps
+            // the /var form on macOS).
+            let root = URL(fileURLWithPath: Self.realPath(base.appendingPathComponent(dirName).path))
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue,
                   let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],

@@ -206,7 +206,7 @@ struct DashboardView: View {
             ForEach(Array(jobs.enumerated()), id: \.element.id) { index, job in
                 JobRow(
                     job: job,
-                    pausedByGameMode: isPausedByGameMode(job),
+                    pausedByGameMode: model.status.isPausedByGameMode(job),
                     isProtected: model.isProtected(job),
                     disabled: model.busy,
                     onToggleProtect: { model.toggleProtect(job) }
@@ -216,10 +216,6 @@ struct DashboardView: View {
                 }
             }
         }
-    }
-    private func isPausedByGameMode(_ job: JobInfo) -> Bool {
-        guard let state = model.status.state, state.on, !job.enabled else { return false }
-        return state.pausedJobs.contains { $0.id == job.id }
     }
     // MARK: Local models
     private var modelsSection: some View {
@@ -327,9 +323,11 @@ struct JobRow: View {
     let onToggleProtect: () -> Void
     @Environment(\.appLanguage) private var language
     private var dotColor: Color {
-        if pausedByGameMode { return .orange }
-        if job.enabled && !job.isPaused { return .green }
-        return Color.secondary.opacity(0.45)
+        switch job.indicator(pausedByGameMode: pausedByGameMode) {
+        case .pausedByGameMode: return .orange
+        case .active: return .green
+        case .disabled: return Color.secondary.opacity(0.45)
+        }
     }
     private var timeText: String {
         if pausedByGameMode, let schedule = job.scheduleDisplay, !schedule.isEmpty {

@@ -69,6 +69,47 @@ final class EngineTests: GameConsoleTestCase {
         XCTAssertTrue(fixture.actionLogText.contains("pause Alpha (a)"))
     }
 
+    // MARK: P3: enabled=true with stale paused markers is active everywhere (UI, on, off)
+
+    func testEnabledJobWithStalePauseMarkersIsActiveInUIAndEngine() throws {
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([
+            jobFixture("e", "Epsilon", state: "paused", pausedAt: "2026-01-02T00:00:00+08:00"),
+            jobFixture("d", "Delta", enabled: false, state: "paused", pausedAt: "2026-01-02T00:00:00+08:00"),
+        ])
+        let engine = fixture.engine
+        var status = engine.status()
+        var epsilon = try XCTUnwrap(status.jobs.first { $0.id == "e" })
+        XCTAssertTrue(epsilon.enabled)
+        XCTAssertTrue(epsilon.hasStalePauseMarkers)
+        XCTAssertFalse(epsilon.isPaused, "engine semantics: enabled=true wins over stale paused markers")
+        XCTAssertFalse(status.isPausedByGameMode(epsilon))
+        XCTAssertEqual(epsilon.indicator(pausedByGameMode: status.isPausedByGameMode(epsilon)), .active,
+                       "enabled job with stale markers must show green, not gray")
+        let delta = try XCTUnwrap(status.jobs.first { $0.id == "d" })
+        XCTAssertEqual(delta.indicator(pausedByGameMode: status.isPausedByGameMode(delta)), .disabled)
+
+        // Engine pauses Epsilon like any enabled job...
+        let on = engine.turnOn()
+        XCTAssertTrue(on.ok, on.output)
+        XCTAssertTrue(fixture.calls.contains("cron pause e"), fixture.calls)
+        status = engine.status()
+        epsilon = try XCTUnwrap(status.jobs.first { $0.id == "e" })
+        XCTAssertFalse(epsilon.enabled)
+        XCTAssertTrue(status.isPausedByGameMode(epsilon))
+        XCTAssertEqual(epsilon.indicator(pausedByGameMode: status.isPausedByGameMode(epsilon)),
+                       .pausedByGameMode, "paused by game mode shows orange")
+
+        // ...and restores it on off, back to active in both engine and UI.
+        let off = engine.turnOff(now: true)
+        XCTAssertTrue(off.ok, off.output)
+        XCTAssertEqual(fixture.job("e")?["enabled"] as? Bool, true)
+        status = engine.status()
+        epsilon = try XCTUnwrap(status.jobs.first { $0.id == "e" })
+        XCTAssertTrue(epsilon.enabled)
+        XCTAssertEqual(epsilon.indicator(pausedByGameMode: status.isPausedByGameMode(epsilon)), .active)
+    }
+
     // MARK: b) idempotent
 
     func testTurnOnIsIdempotent() throws {
@@ -166,6 +207,46 @@ final class EngineTests: GameConsoleTestCase {
         XCTAssertTrue(dead, "fake llama-server should be terminated")
         let guardSpawned = fixture.waitUntil { fixture.selfLogText.contains("--guard") }
         XCTAssertTrue(guardSpawned, "guard should be spawned: \(fixture.selfLogText)")
+    }
+
+    // MARK: P3: model reload wording matches what `off` actually restores
+
+    func testModelReloadWordingMatchesOffBehaviour() throws {
+        let zh = UserCopy.timeoutReminderBody(hours: 2, language: .zh)
+        let en = UserCopy.timeoutReminderBody(hours: 2, language: .en)
+        XCTAssertTrue(zh.contains("本地模型需按需重新加载"), zh)
+        XCTAssertTrue(en.contains("reloaded on demand"), en)
+        XCTAssertFalse(zh.contains("恢复定时任务和本地模型"), "reminder must not promise automatic model restore: \(zh)")
+        XCTAssertFalse(en.contains("restore scheduled tasks and local models"), en)
+        XCTAssertTrue(UserCopy.timeoutReminderTitle(.zh).contains("提醒"))
+        XCTAssertFalse(UserCopy.timeoutReminderTitle(.en).isEmpty)
+
+        try skipIfHostHasLocalModels()
+        let fixture = try makeFixture(colima: false)
+        try fixture.writeJobs([jobFixture("a", "Alpha")])
+        XCTAssertTrue(SettingsStore.save(fixture.env, ConsoleSettings()), "unloadModels defaults on")
+        let llamaPath = fixture.root.appendingPathComponent("llama-server")
+        try FileManager.default.copyItem(atPath: "/bin/sleep", toPath: llamaPath.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: llamaPath.path)
+        let model = Process()
+        model.executableURL = llamaPath
+        model.arguments = ["30"]
+        try model.run()
+        defer { if model.isRunning { model.terminate() } }
+        let modelPID = model.processIdentifier
+        XCTAssertTrue(fixture.waitUntil(timeout: 2) {
+            ProcessTable.localModelProcesses().contains { $0.id.pid == modelPID }
+        })
+
+        let on = fixture.engine.turnOn()
+        XCTAssertTrue(on.ok, on.output)
+        XCTAssertTrue(fixture.waitUntil(timeout: 3) { !ProcessTable.isRunning(modelPID) },
+                      "turnOn unloads the local model")
+        let off = fixture.engine.turnOff(now: true)
+        XCTAssertTrue(off.ok, off.output)
+        XCTAssertTrue(off.output.contains(UserCopy.modelsNotRestoredNote), off.output)
+        XCTAssertFalse(ProcessTable.isRunning(modelPID), "off never relaunches unloaded models")
+        XCTAssertNil(JobStore.loadState(fixture.env))
     }
 
     // MARK: d2) Splash unload

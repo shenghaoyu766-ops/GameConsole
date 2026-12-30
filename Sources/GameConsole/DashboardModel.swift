@@ -268,23 +268,21 @@ final class DashboardModel: ObservableObject {
             Notifier.shared.cancelTimeout()
             return
         }
+        let copyLanguage = UserCopy.language(language.pick("zh", "en"))
         Notifier.shared.scheduleTimeout(
             hours: hours, since: date,
-            title: loc("游戏模式提醒", "Game Mode Reminder"),
-            body: loc("游戏模式已开启 \(hours) 小时，记得退出并恢复定时任务和本地模型。",
-                      "Game mode has been on for \(hours) h — remember to exit and restore scheduled tasks and local models.")
-        )
+            title: UserCopy.timeoutReminderTitle(copyLanguage),
+            body: UserCopy.timeoutReminderBody(hours: hours, language: copyLanguage))
     }
     private func handleRestoreFailure(_ info: [AnyHashable: Any]?) {
         guard settings.notifyRestoreFailure else { return }
-        let jobID = (info?["id"] as? String) ?? ""
-        let name = (info?["name"] as? String) ?? jobID
+        let failure = ScheduledTaskRestoreFailure(userInfo: info)
+        let copyLanguage = UserCopy.language(language.pick("zh", "en"))
         Notifier.shared.notify(
-            id: "com.gameconsole.app.restore.\(jobID)",
-            title: loc("定时任务恢复失败", "Scheduled task restore failed"),
-            body: loc("\(name) 未能自动恢复。请运行 game-mode off --now 或手动恢复该任务。",
-                      "\(name) could not be restored automatically. Run `game-mode off --now` or resume it manually.")
-        )
+            id: "com.gameconsole.app.restore.\(failure.id)",
+            title: UserCopy.restoreFailureTitle(copyLanguage),
+            body: UserCopy.restoreFailureBody(name: failure.name, id: failure.id,
+                                             manual: failure.manual, language: copyLanguage))
     }
     // MARK: Timers
     private func modeChangedExternally() {

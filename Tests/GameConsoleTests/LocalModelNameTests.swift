@@ -49,6 +49,61 @@ final class LocalModelNameTests: XCTestCase {
         XCTAssertNil(OllamaModelCatalog.manifestDisplayName(relativePath: "ollama.com/onlytwo"))
     }
 
+    // MARK: P3: positive cache is bounded by TTL
+
+    func testOllamaCatalogCacheExpiresForRenameDeleteAndAliases() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("gc-ollama-\(UUID().uuidString)")
+        defer {
+            OllamaModelCatalog.resetCacheForTests()
+            OllamaModelCatalog.testNow = nil
+            OllamaModelCatalog.testModelsRoot = nil
+            try? fm.removeItem(at: root)
+        }
+        OllamaModelCatalog.testModelsRoot = root
+        var now = Date(timeIntervalSince1970: 1_000)
+        OllamaModelCatalog.testNow = { now }
+        OllamaModelCatalog.resetCacheForTests()
+
+        let digestHex = String(repeating: "a", count: 64)
+        let blob = "/tmp/models/blobs/sha256-\(digestHex)"
+        let manifests = root.appendingPathComponent("manifests/ollama.com/library/llama3")
+        func writeManifest(tag: String) throws {
+            try fm.createDirectory(at: manifests, withIntermediateDirectories: true)
+            let body = #"{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"sha256:\#(digestHex)"}]}"#
+            try body.write(to: manifests.appendingPathComponent(tag), atomically: true, encoding: .utf8)
+        }
+
+        try writeManifest(tag: "8b")
+        XCTAssertEqual(OllamaModelCatalog.modelName(forBlobPath: blob), "llama3:8b")
+
+        // Rename while the same blob stays loaded: bounded TTL keeps the old name briefly, then refreshes.
+        try fm.removeItem(at: manifests.appendingPathComponent("8b"))
+        try writeManifest(tag: "9b")
+        now = now.addingTimeInterval(OllamaModelCatalog.cacheTTL - 1)
+        XCTAssertEqual(OllamaModelCatalog.modelName(forBlobPath: blob), "llama3:8b",
+                       "positive cache hits are bounded by the TTL")
+        now = now.addingTimeInterval(2)
+        XCTAssertEqual(OllamaModelCatalog.modelName(forBlobPath: blob), "llama3:9b",
+                       "renamed tag must be picked up after the TTL")
+
+        // Delete: the old positive entry must not survive the TTL.
+        try fm.removeItem(at: manifests.appendingPathComponent("9b"))
+        now = now.addingTimeInterval(OllamaModelCatalog.cacheTTL + 1)
+        XCTAssertNil(OllamaModelCatalog.modelName(forBlobPath: blob),
+                     "deleted manifest must stop resolving after the TTL")
+
+        // Same digest with multiple aliases: deterministic pick, then fall back after deletion.
+        try writeManifest(tag: "10b")
+        try writeManifest(tag: "2b")
+        now = now.addingTimeInterval(OllamaModelCatalog.cacheTTL + 1)
+        XCTAssertEqual(OllamaModelCatalog.modelName(forBlobPath: blob), "llama3:2b",
+                       "multiple aliases for one digest pick the shortest/lexicographic name")
+        try fm.removeItem(at: manifests.appendingPathComponent("2b"))
+        now = now.addingTimeInterval(OllamaModelCatalog.cacheTTL + 1)
+        XCTAssertEqual(OllamaModelCatalog.modelName(forBlobPath: blob), "llama3:10b")
+    }
+
     func testOllamaBlobDigestAndManifestLayers() {
         let blob = "/Users/x/.ollama/models/blobs/sha256-06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439"
         XCTAssertEqual(OllamaModelCatalog.blobDigest(fromPath: blob),

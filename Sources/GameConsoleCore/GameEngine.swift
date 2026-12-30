@@ -677,6 +677,13 @@ public final class GameEngine {
                 appendAction(lines)
                 return ActionResult(ok: ok, output: lines.joined(separator: "\n"))
             }
+            /// Shared ending for every successful `off`: state cleared plus the reminder that
+            /// local models stay unloaded (`off` never relaunches them).
+            func logStateCleared() {
+                log("state cleared")
+                log("free memory now: \(freeMemoryString())")
+                log(UserCopy.modelsNotRestoredNote)
+            }
             func handleNotOn(prefix: String, nothingMessage: String? = nil) -> ActionResult {
                 if fm.fileExists(atPath: env.queueFile.path) {
                     if immediate { return flushQueue(progress: progress) }
@@ -859,8 +866,7 @@ public final class GameEngine {
                             return finish(false)
                         case .started, .ready:
                             log("warn  \(failed.count) job(s) could not resume now; queued for retry")
-                            log("state cleared")
-                            log("free memory now: \(freeMemoryString())")
+                            logStateCleared()
                             return finish(true)
                         }
                     }
@@ -887,8 +893,7 @@ public final class GameEngine {
                             return finish(false)
                         case .started, .ready:
                             log("warn  \(pendingItems) restore failed; queued for retry")
-                            log("state cleared")
-                            log("free memory now: \(freeMemoryString())")
+                            logStateCleared()
                             return finish(true)
                         }
                     }
@@ -902,8 +907,7 @@ public final class GameEngine {
                 if !JobStore.deleteFile(env.queueFile) {
                     log("warn  could not remove stale restore queue: \(env.queueFile.path)")
                 }
-                log("state cleared")
-                log("free memory now: \(freeMemoryString())")
+                logStateCleared()
                 return finish(true)
             }
             if candidates.isEmpty && !colimaPending && !gatewayPending {
@@ -915,8 +919,7 @@ public final class GameEngine {
                     log("warn  could not remove stale restore queue: \(env.queueFile.path)")
                 }
                 log("no paused jobs left to restore")
-                log("state cleared")
-                log("free memory now: \(freeMemoryString())")
+                logStateCleared()
                 return finish(true)
             }
             let start = nowEpoch()
@@ -954,8 +957,7 @@ public final class GameEngine {
                 log("note  restore worker started; waiting for it to confirm the role lock")
                 log("(use \"game-mode off --now\" to resume everything instantly)")
             }
-            log("state cleared")
-            log("free memory now: \(freeMemoryString())")
+            logStateCleared()
             return finish(true)
         }
     }

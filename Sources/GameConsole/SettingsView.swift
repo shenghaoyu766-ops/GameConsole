@@ -207,8 +207,8 @@ struct SettingsView: View {
             return lang.pick("开启游戏模式时暂停 Hermes 定时任务，并运行 game-mode-agents.json 中配置的本地任务适配器；退出时恢复。",
                              "Pause Hermes scheduled tasks and run local task hooks configured in game-mode-agents.json while game mode is on; restore them on exit.")
         case .unloadModels:
-            return lang.pick("进入游戏模式时结束 llama-server 和 Splash 的本地模型进程，释放内存和显存。",
-                             "Stop local model processes (llama-server and Splash) when game mode starts to free memory and GPU memory.")
+            return lang.pick("进入游戏模式时结束 llama-server 和 Splash 的本地模型进程，释放内存和显存；退出后不会自动重新启动，需按需重新加载。",
+                             "Stop local model processes (llama-server and Splash) when game mode starts to free memory and GPU memory; they are not relaunched on exit — reload them on demand.")
         case .stopColima:
             return lang.pick("进入游戏模式时停止正在运行的 colima 虚拟机，退出时重新启动。",
                              "Stop the running colima VM when game mode starts and start it again on exit.")
